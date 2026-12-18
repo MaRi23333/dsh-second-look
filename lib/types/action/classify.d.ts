@@ -6,11 +6,10 @@
  * plus observed target state. It never grants anything it cannot establish:
  * an unknown scope, an unverified adapter or an unrecognized tool is review.
  *
- * Tier difference: `daily` exempts ordinary network reads (search/fetch);
- * `strict` reviews them. Execution, delegation and unknown tools are always
- * reviewed (task-doc: 执行类操作是审核重点).
+ * Execution, network access, delegation and unknown tools are always reviewed.
  */
 import type { RiskSignal, ReviewTier, UnifiedAction } from './types.js';
+import { parseApplyPatchInput } from './adapters.js';
 export interface Classification {
     readonly disposition: 'exempt' | 'review';
     /** Refined signals (candidate signals may be dropped when state disproves them). */
@@ -21,7 +20,8 @@ export interface Classification {
 /**
  * Classify one action.
  * @param action - the unified action with local arguments and target states.
+ * @param patch - the adapter’s already parsed patch, when available.
  * @returns the disposition and the refined signals/reasons.
  */
-export declare function classifyAction(action: UnifiedAction, tier?: ReviewTier): Classification;
+export declare function classifyAction(action: UnifiedAction, tier?: ReviewTier, patch?: ReturnType<typeof parseApplyPatchInput>): Classification;
 //# sourceMappingURL=classify.d.ts.map

@@ -11,30 +11,30 @@
 <p align="center">
   <a href="https://github.com/MaRi23333/dsh-second-look/actions/workflows/ci.yml"><img src="https://github.com/MaRi23333/dsh-second-look/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License: Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.1--rc.5%20%3C0.3.0--0-4d6bfe?style=flat-square" alt="DeepSeek Harness >=0.2.1-rc.5 <0.3.0-0" />
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2%20%7C%200.3-4d6bfe?style=flat-square" alt="DeepSeek Harness 0.2 / 0.3" />
 </p>
 
 **Usually work in Full access, but want a second opinion before your agent overwrites a file?**
 
-In [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH), choose **Routine review** from the permissions menu in the message box. Your agent has the same filesystem access as in Full access mode. It can usually read the project docs and create a new guide in the project without stopping for approval. If it tries to overwrite the entire README, a reviewer model you choose checks the action first. The reviewer can allow it, block it, or ask you to decide in DSH.
+In [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH), choose **Routine review** from the permissions menu in the message box. Your agent has the same filesystem access as in Full access mode. Routine reads and small in-workspace edits such as reading project docs or creating a new guide usually continue without stopping after parameter-contract, active-preset-scope, and official-module checks: when the host exposes per-registration provenance it is verified strictly, and on hosts without that capability yet Routine review trusts plugins the user has installed in the active preset (active global loader entries on older hosts). The specific registrant cannot be verified; detectable agent shadows and preset-to-global fallbacks still go to review. Whole-file overwrites, deletes, large patches or patches with impact that cannot be reliably verified, sensitive files, shell commands, and network actions still go to the reviewer model. If it tries to overwrite the entire README, a reviewer model you choose checks the action first. The reviewer can allow it, block it, or ask you to decide in DSH.
 
 ## Which review plugin fits your workflow?
 
-If you want an AI to review shell commands while you approve file writes yourself, the upstream [dsh-auto-review](https://github.com/PerryLink/dsh-auto-review) plugin lets you set a policy for each tool. Second Look’s presets let you choose by task. Routine review keeps interruptions to a minimum. Actions that pass its rules run without making you click through another prompt or wait for a reviewer. Switch that session to **Enhanced review** when you want a closer look at diffs or scripts. Sessions left in DSH’s built-in Full access mode keep their usual behavior.
+If you want an AI to review shell commands while you approve file writes yourself, the upstream [dsh-auto-review](https://github.com/PerryLink/dsh-auto-review) plugin lets you set a policy for each tool. Second Look’s presets let you choose by task. Routine review keeps interruptions to a minimum: routine reads and small edits that pass contract, preset-scope, and official-module checks run directly, with the same strict check when the host exposes per-registration provenance. Switch that session to **Enhanced review** when you want a closer look at diffs or scripts; Enhanced review keeps provenance strictly fail-closed, so without host per-registration provenance even routine reads and edits go to the reviewer instead of trusting module-list presence alone. Sessions left in DSH’s built-in Full access mode keep their usual behavior.
 
 **Stepping away from your desk?** Pair Second Look with [ServerChan Watchdog](https://github.com/MaRi23333/dsh-serverchan-watchdog). Once configured, it sends a phone notification when a tool approval has been waiting in DSH longer than your chosen delay (five minutes by default). Return to DSH to approve or decline.
 
-> **Beta 0.1.6** · Requires DSH `>=0.2.1-rc.5 <0.3.0-0` and a reviewer model you trust.
+> **0.1.7** has been tested on DSH `0.3.0-rc.4` and continues to support DSH 0.2. Configure a reviewer model you trust before use.
 
 ## Download and install
 
-Requires DSH `>=0.2.1-rc.5 <0.3.0-0`. You can install it in the desktop app without opening a terminal.
+The **0.1.7** release packages below support DSH `0.3.0-rc.4` and retain compatibility with DSH 0.2.
 
-1. In the sidebar, open **Plugins → Add plugin** and enter `dsh-second-look@latest`. To install this version specifically, enter `dsh-second-look@0.1.6`.
+1. In the sidebar, open **Plugins → Add plugin** and enter `dsh-second-look@latest`. To install this version specifically, enter `dsh-second-look@0.1.7`.
 2. Select **Enable now** after installation. If a restart is requested, choose **Quit** from the application menu and reopen DSH.
 3. Look for **Settings → Second Look** to confirm it is enabled.
 
-**Prefer a download?** [Download dsh-second-look-0.1.6.tgz](https://github.com/MaRi23333/dsh-second-look/releases/download/v0.1.6/dsh-second-look-0.1.6.tgz). Leave it packed and enter its full path in the same **Add plugin** box, then enable it as above. [View on npm](https://www.npmjs.com/package/dsh-second-look)
+**Prefer a download?** [Download dsh-second-look-0.1.7.tgz](https://github.com/MaRi23333/dsh-second-look/releases/download/v0.1.7/dsh-second-look-0.1.7.tgz). Leave it packed and enter its full path in the same **Add plugin** box, then enable it as above. [View on npm](https://www.npmjs.com/package/dsh-second-look)
 
 <details>
 <summary>Install with the desktop CLI</summary>
@@ -42,11 +42,11 @@ Requires DSH `>=0.2.1-rc.5 <0.3.0-0`. You can install it in the desktop app with
 Start DSH Desktop once, select **Manage dsh Command… → Install** from the application menu, then quit the app. In a new terminal, run:
 
 ```sh
-dsh plugin --profile desktop add dsh-second-look@0.1.6
+dsh plugin --profile desktop add dsh-second-look@0.1.7
 dsh plugin --profile desktop list
 ```
 
-Once you see `dsh-second-look@0.1.6`, reopen Desktop and enable the plugin. Use the `dsh` command bundled with Desktop; a standalone CLI installed with npm or run with `npx` cannot manage desktop plugins.
+Once you see `dsh-second-look@0.1.7`, reopen Desktop and enable the plugin. Use the `dsh` command bundled with Desktop; a standalone CLI installed with npm or run with `npx` cannot manage desktop plugins.
 
 </details>
 
@@ -65,8 +65,8 @@ Open the permissions menu in the message box and choose Routine or Enhanced revi
 
 | Tier | Best suited to | How it reviews |
 | --- | --- | --- |
-| **Routine review** | Everyday development and tool use | Routine reads and ordinary new-file writes pass by rule. Whole-file overwrites of existing non-empty files are reviewed; risky actions go to the independent model, which can make one more round of read-only checks. |
-| **Enhanced review** | Tasks needing closer inspection of code changes, scripts, or outbound actions | Adds inspection of diffs and scripts, up to three rounds of read-only checks, and a tool the agent can use to see which files have been reviewed before it finishes. |
+| **Routine review** | Everyday development and tool use | Prioritizes low interruption: routine reads and small in-workspace edits pass by rule after contract, preset-scope, and official-module checks (per-registration provenance is still verified strictly when the host exposes it). Large patches or patches with impact that cannot be reliably verified, whole-file overwrites of existing non-empty files, deletes, sensitive files, shell commands, network actions, and shadowed tools go to the reviewer, which can make one more round of read-only checks. |
+| **Enhanced review** | Tasks needing closer inspection of code changes, scripts, or outbound actions | Keeps provenance strictly fail-closed: without host per-registration provenance, even routine reads and edits go to the reviewer rather than trusting module-list presence alone. Adds inspection of diffs and scripts, up to three rounds of read-only checks, and a tool the agent can use to see which files have been reviewed before it finishes. |
 
 Routine review passes main model requests through as written. Enhanced review checks them for sensitive content and uses a redacted copy when possible. Both tiers redact matched evidence before sending it to the independent reviewer. When you switch from Enhanced to Routine, the composer warns that future requests may send sensitive content from the conversation history as written.
 
@@ -81,6 +81,7 @@ You choose the reviewer model, and Enhanced review can use a separate one. Subag
 
 - **The reviewer can miss things.** It may allow a risky action or block a harmless one. Calling the reviewer also takes time and uses extra tokens.
 - **Only some actions are checked.** In sessions with review enabled, Second Look checks tool calls that go through DSH approval. It cannot stop another plugin from accessing files or the network directly. It does not replace an OS sandbox.
+- **Rule-based exemptions check tool provenance by tier.** Routine reads, new files and ordinary edits check the dispatched definition and parameter contract. Both tiers strictly verify per-registration provenance when the host exposes it. Without it, Enhanced review sends these calls to the reviewer model. Routine review trusts plugins installed by the user in the active preset and checks the active official module, scope, tool name and contract (active global loader entries on older hosts). The specific registrant cannot be verified in this case; detectable agent shadows and preset-to-global fallbacks go to review. Second Look's own `second_look_finalize` is exempt by rule in Routine review. `apply_patch` impact is computed for each stage of actual DSH patch matching per host file identity (`targetKey`); if impact cannot be reliably determined, the call is sent to review.
 - **Enhanced review can block a model request.** If a request contains matched sensitive content and disclosure is unauthorized, Second Look tries to redact it and checks the copy before sending. It returns a block error if it cannot safely send a copy. DSH approval dialogs are for tool calls.
 - **The AI can reply before every file has been reviewed.** In Enhanced review, the agent has to run the final file check itself. You can ask it to list any files still awaiting review before it finishes.
 

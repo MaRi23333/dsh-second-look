@@ -70,7 +70,6 @@ export function apply(ctx: ClientContext): void {
     effect: (fn: () => void | (() => void), label: string) => void
   }
   const host = ctx as unknown as CatalogHost & {
-    remote: Parameters<typeof loadReviewerCatalog>[0]
     sessions: {
       binding: (id: string) => { session: { command: (line: string) => Promise<{ ok: boolean; value?: { matched: boolean } }> } } | undefined
       scope?: (id: string) => ClientContext | undefined
@@ -130,7 +129,7 @@ export function apply(ctx: ClientContext): void {
           config: () => fetchConfig(),
           saveConfig: patch => saveConfig(patch),
           status: () => fetchStatus(),
-          modelCatalog: () => loadReviewerCatalog(host.remote),
+          modelCatalog: () => loadReviewerCatalog(ctx),
           audit: fetchAudit,
           clearAudit,
         }),

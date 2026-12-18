@@ -44,8 +44,8 @@ describe('isUnmarkedHostVersion', () => {
   // one unmarked event and only then degrade — losing that event from the
   // in-memory mirror and leaving the per-turn budgets under-counted, which
   // turned two answerer specs red.
-  it('flags every published 0.2.x prerelease line', () => {
-    for (const version of ['0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-rc.1']) {
+  it('flags every published 0.2.x prerelease line and 0.3.x line', () => {
+    for (const version of ['0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-rc.1', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0']) {
       expect(isUnmarkedHostVersion(version), `${version} must classify as unmarked`).toBe(true)
     }
   })

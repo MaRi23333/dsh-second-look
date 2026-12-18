@@ -14,6 +14,7 @@
 import { describe, expect, it } from 'vitest'
 import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { fileProvider, nativeGet, nativeRegistrationOf } from './native-tools.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import {
@@ -173,6 +174,9 @@ function gateHarness(
   const current = (session: unknown) => selected.get(session) ?? fallback(session)
   ctx.provide('permissionPresets', { current, names: ['second-look-daily', 'second-look-strict'], set: (session: unknown, value: string) => { selected.set(session, value) } } as never)
   const bus = seamBus()
+  fileProvider(ctx)
+  bus.tools.get = nativeGet
+  bus.tools.registrationOf = nativeRegistrationOf
   const handle = mountGate(ctx, config(overrides), { fs: probeFs(), seams: bus, settingsPersistence })
   return { bus, llm, handle, session }
 }

@@ -31,6 +31,8 @@ export interface ExecutionIdentity {
   readonly argHash: string
   /** The gate configuration revision the decision was made under. */
   readonly configVersion: string
+  readonly targetKey?: string
+  readonly definition?: unknown
 }
 
 /** Who produced the allow — for audit and status. */
@@ -161,11 +163,13 @@ export class SettlementMap {
     const argsMatch = entry.identity.argHash === identity.argHash
     const sessionMatch = entry.identity.sessionId === identity.sessionId
     const configMatch = entry.identity.configVersion === identity.configVersion
-    if (!(tokenMatch && toolMatch && argsMatch && sessionMatch && configMatch)) {
+    const targetMatch = entry.identity.targetKey === identity.targetKey
+    const definitionMatch = entry.identity.definition === identity.definition
+    if (!(tokenMatch && toolMatch && argsMatch && sessionMatch && configMatch && targetMatch && definitionMatch)) {
       return {
         ok: false,
         reason: t(`调用 ${identity.callId}（${identity.toolName}）的执行信息与审批记录不一致：`, `gate record mismatch for ${identity.callId} (${identity.toolName}): `)
-          + `token:${tokenMatch} tool:${toolMatch} args:${argsMatch} session:${sessionMatch} config:${configMatch}`,
+          + `token:${tokenMatch} tool:${toolMatch} args:${argsMatch} session:${sessionMatch} config:${configMatch} target:${targetMatch} definition:${definitionMatch}`,
       }
     }
     if (entry.invalidated) {
@@ -238,6 +242,12 @@ export class SettlementMap {
       if (!entry.consumed && !entry.invalidated) count += 1
     }
     return count
+  }
+
+  /** Earlier tool evidence is useful only on its original machine and in its original directory. */
+  sameTarget(callId: string, sessionId: string, key: string): boolean {
+    const identity = this.entries.get(callId)?.identity
+    return identity?.sessionId === sessionId && identity.targetKey === key
   }
 
   /** Whether a call id currently has a live entry (test/status helper). */

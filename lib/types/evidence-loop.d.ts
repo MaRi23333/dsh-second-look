@@ -20,8 +20,8 @@ import { type ReviewTier } from './tier.js';
 import { type ProbeFileSystem } from './evidence/probe.js';
 /** Execution-side dependencies of the loop (the probe surface and the clock). */
 export interface EvidenceLoopDeps {
-    /** The restricted probe filesystem (see `createNodeProbeFs`). */
-    readonly fs: ProbeFileSystem;
+    /** No local probe filesystem is supplied for executions on another host. */
+    readonly fs: ProbeFileSystem | undefined;
     /** Injectable clock for tests; defaults to `Date.now`. */
     readonly now?: () => number;
 }

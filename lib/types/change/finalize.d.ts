@@ -40,6 +40,7 @@ export interface FinalizeInputs {
     readonly tier: ReviewTier;
     readonly configVersion: string;
     readonly cwd: string | undefined;
+    readonly coverageGaps?: readonly string[];
     /** Human-allowed action labels (tool + call id), newest first. */
     readonly userAllowedActions: readonly string[];
     readonly signal?: AbortSignal | undefined;

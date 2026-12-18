@@ -44,6 +44,7 @@ export interface FinalizeInputs {
   readonly tier: ReviewTier
   readonly configVersion: string
   readonly cwd: string | undefined
+  readonly coverageGaps?: readonly string[]
   /** Human-allowed action labels (tool + call id), newest first. */
   readonly userAllowedActions: readonly string[]
   readonly signal?: AbortSignal | undefined
@@ -60,16 +61,21 @@ export interface FinalizeInputs {
  * @returns the four-bucket report.
  */
 export async function collectFinalizeReport(inputs: FinalizeInputs): Promise<FinalizeReport> {
+  const gaps = [...inputs.coverageGaps ?? []]
+  if (inputs.cwd === undefined) {
+    if (gaps.length === 0) gaps.push('execution directory unavailable')
+    return { reviewed: [], pending: [], userAllowed: inputs.userAllowedActions, gaps, completed: false, collectedAt: Date.now() }
+  }
   const snapshot: BatchSnapshot = await collectFullBatch(
     inputs.fs,
     inputs.git,
-    inputs.cwd ?? '.',
+    inputs.cwd,
     inputs.observedPaths,
     inputs.signal,
   )
   const reviewed: string[] = []
   const pending: string[] = []
-  const gaps = [...snapshot.gaps]
+  gaps.push(...snapshot.gaps)
   for (const file of snapshot.files) {
     // Per-file content-verified reuse: an unchanged file keeps its review
     // evidence even when other files changed. A file whose content is not

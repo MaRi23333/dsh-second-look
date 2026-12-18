@@ -6,11 +6,10 @@
  * plus observed target state. It never grants anything it cannot establish:
  * an unknown scope, an unverified adapter or an unrecognized tool is review.
  *
- * Tier difference: `daily` exempts ordinary network reads (search/fetch);
- * `strict` reviews them. Execution, delegation and unknown tools are always
- * reviewed (task-doc: 执行类操作是审核重点).
+ * Execution, network access, delegation and unknown tools are always reviewed.
  */
 import type { RiskSignal, ReviewTier, UnifiedAction } from './types.ts'
+import { parseApplyPatchInput } from './adapters.ts'
 import { isGitControlPath } from '../protected-paths.ts'
 
 export interface Classification {
@@ -21,35 +20,48 @@ export interface Classification {
   readonly reasons: readonly string[]
 }
 
-/** Below this many bytes an "emptied" file counts as trivial, not a mass-clear. */
-const TRIVIAL_FILE_BYTES = 64
-
 /** A replaced fragment covering at least this share of the file is "important". */
 const IMPORTANT_REPLACEMENT_SHARE = 0.5
 
-function targetFacts(action: UnifiedAction): {
+function targetFacts(action: UnifiedAction, parsedPatch: ReturnType<typeof parseApplyPatchInput> | undefined): {
   anyUnknownScope: boolean
-  anyExisting: boolean
-  anyLarge: boolean
-  replacementShareKnown: boolean
+  clearsExisting: boolean
   importantReplacement: boolean
 } {
   let anyUnknownScope = false
-  let anyExisting = false
-  let anyLarge = false
-  let replacementShareKnown = false
+  let clearsExisting = false
   let importantReplacement = false
   for (const target of action.targets) {
     if (target.scope === 'unknown') anyUnknownScope = true
     const state = target.state
-    if (state === undefined) continue
-    if (state.exists) {
-      anyExisting = true
-      if (state.sizeBytes !== undefined && state.sizeBytes > TRIVIAL_FILE_BYTES) anyLarge = true
+    const patchStat = parsedPatch?.byPath.get(target.rawPath)
+    if (parsedPatch !== undefined) {
+      // A patch target with no per-spelling stat was never verified against
+      // actual host matching; fail closed.
+      if (patchStat === undefined) anyUnknownScope = true
+      if (state !== undefined && state.exists && patchStat?.emptyResult) clearsExisting = true
+      if (patchStat?.kind === 'update') {
+        if (patchStat.verifiedImpact !== true) {
+          // Patch-text `-` line estimates are not proof of actual removal
+          // under loose matching; only simulated host impact may exempt.
+          anyUnknownScope = true
+        } else if (state !== undefined && state.exists) {
+          const basis = patchStat.basisBytes ?? state.sizeBytes
+          if (basis === undefined) {
+            anyUnknownScope = true
+          } else if (basis > 0 && patchStat.removedBytes >= basis * IMPORTANT_REPLACEMENT_SHARE) {
+            importantReplacement = true
+          }
+        }
+      }
+    } else if (state !== undefined && state.exists) {
+      clearsExisting = true
     }
+    if (state === undefined) continue
     if (action.effect === 'edit' && state.exists && state.sizeBytes !== undefined && state.sizeBytes > 0) {
-      replacementShareKnown = true
-      const oldString = readStringField(action.arguments, 'old_string')
+      if (parsedPatch !== undefined) continue
+
+      const oldString = readStringField(action.arguments, 'old_string') ?? readStringField(action.arguments, 'old_str')
       // BYTES to BYTES (T08 红队 §1c): the string length is UTF-16 code units
       // while sizeBytes is disk bytes — CJK-heavy files must not slip under
       // the threshold at full-file replacement.
@@ -59,7 +71,7 @@ function targetFacts(action: UnifiedAction): {
       }
     }
   }
-  return { anyUnknownScope, anyExisting, anyLarge, replacementShareKnown, importantReplacement }
+  return { anyUnknownScope, clearsExisting, importantReplacement }
 }
 
 function readStringField(args: unknown, name: string): string | undefined {
@@ -71,18 +83,21 @@ function readStringField(args: unknown, name: string): string | undefined {
 /**
  * Classify one action.
  * @param action - the unified action with local arguments and target states.
+ * @param patch - the adapter’s already parsed patch, when available.
  * @returns the disposition and the refined signals/reasons.
  */
-export function classifyAction(action: UnifiedAction, tier: ReviewTier = action.tier): Classification {
+export function classifyAction(action: UnifiedAction, tier: ReviewTier = action.tier, patch?: ReturnType<typeof parseApplyPatchInput>): Classification {
   const signals = [...action.signals]
   const reasons: string[] = []
-  const facts = targetFacts(action)
+  const parsedPatch = action.toolName === 'apply_patch'
+    ? patch ?? parseApplyPatchInput(readStringField(action.arguments, 'input') ?? '') : undefined
+  const facts = targetFacts(action, parsedPatch)
 
   // 1. Establish-or-review: an unestablished scope is never exempt. A
   //    write/edit with NO target at all is unestablished too — an empty
   //    `targets` array must not slip through `some`/`every` vacuous truth
   //    (T02 review F01).
-  const targetlessMutation = (action.effect === 'write' || action.effect === 'edit') && action.targets.length === 0
+  const targetlessMutation = (action.effect === 'write' || action.effect === 'edit' || action.effect === 'delete') && action.targets.length === 0
   if (
     facts.anyUnknownScope
     || targetlessMutation
@@ -96,8 +111,9 @@ export function classifyAction(action: UnifiedAction, tier: ReviewTier = action.
   //    EXISTING file is always the risk (T08 红队 §1b — a small state file
   //    like `.git/HEAD` or `.nvmrc` is not harmless because it is short);
   //    the trivial-file exemption only ever applies to NEW files.
+  if (parsedPatch && facts.clearsExisting && !signals.includes('mass-clear')) signals.push('mass-clear')
   if (signals.includes('mass-clear')) {
-    if (facts.anyExisting) {
+    if (facts.clearsExisting) {
       reasons.push('empties existing file content')
     } else {
       const index = signals.indexOf('mass-clear')
@@ -116,8 +132,12 @@ export function classifyAction(action: UnifiedAction, tier: ReviewTier = action.
   // New files and verified empty files have no old content to overwrite;
   // ordinary small edits retain their exemption below. Missing size evidence
   // routes to review rather than treating an existing file as empty.
-  if (action.effect === 'write' && action.targets.some(target => target.state?.exists
-    && (target.state.kind !== 'file' || target.state.sizeBytes !== 0))) {
+  const overwritesExisting = action.targets.some(target => {
+    const patchStat = parsedPatch?.byPath.get(target.rawPath)
+    return (action.effect === 'write' || patchStat?.kind === 'add' || patchStat?.hasAdd === true)
+      && target.state?.exists && (target.state.kind !== 'file' || target.state.sizeBytes !== 0)
+  })
+  if (overwritesExisting) {
     signals.push('unverified-overwrite')
     reasons.push('whole-file write overwrites existing content without a verified content comparison')
   }
@@ -164,6 +184,8 @@ export function classifyAction(action: UnifiedAction, tier: ReviewTier = action.
         signals,
         reasons: [`network access sends data to an external endpoint — reviewed in every tier (current tier: ${tier})`],
       }
+    case 'delete':
+      return { disposition: 'review', signals, reasons: ['file deletion or move requires review'] }
     case 'execute':
       return { disposition: 'review', signals, reasons: ['execution effects are the review focus'] }
     case 'delegate':

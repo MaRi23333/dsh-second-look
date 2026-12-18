@@ -11,6 +11,8 @@ export interface ExecutionIdentity {
     readonly argHash: string;
     /** The gate configuration revision the decision was made under. */
     readonly configVersion: string;
+    readonly targetKey?: string;
+    readonly definition?: unknown;
 }
 /** Who produced the allow — for audit and status. */
 export type DecidedBy = 'exempt' | 'reviewer' | 'human' | 'fallback';
@@ -103,6 +105,8 @@ export declare class SettlementMap {
     invalidateAll(reason: string): void;
     /** How many entries are pending (status surface). */
     get size(): number;
+    /** Earlier tool evidence is useful only on its original machine and in its original directory. */
+    sameTarget(callId: string, sessionId: string, key: string): boolean;
     /** Whether a call id currently has a live entry (test/status helper). */
     has(callId: string): boolean;
 }

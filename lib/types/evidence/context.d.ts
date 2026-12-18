@@ -42,6 +42,7 @@ interface ContextCall {
     readonly callId: string;
     readonly arguments: unknown;
     readonly targetPaths: readonly string[];
+    readonly sameTarget?: (callId: string) => boolean;
     readonly parentSessionId?: string | undefined;
 }
 /** Select decision evidence from the same session snapshot as the pending call. */

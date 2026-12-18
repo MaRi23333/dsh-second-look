@@ -57,7 +57,17 @@ it('searches reasons and keeps its filter when leaving and returning to history'
   await click('#sl-tab-settings'); await click('#sl-tab-history'); expect(el.querySelector<HTMLInputElement>('.sl-audit-search')!.value).toBe('not-found')
   await fill('.sl-audit-search', '私钥'); expect(el.querySelectorAll('.sl-audit-entry')).toHaveLength(1)
 })
+function catalogHost(services: Record<string, unknown>) {
+  return { get: (name: string) => services[name] }
+}
+it('uses the 0.3 catalog when available and preserves errors from that route', async () => {
+  const legacy = vi.fn(async () => ({ ok: true, value: catalog }))
+  const models = { catalog: async () => ({ ok: true, value: catalog }) }
+  expect(await loadReviewerCatalog(catalogHost({ 'remote.models': models, 'remote.session': { modelCatalog: legacy } }))).toEqual({ ok: true, value: catalog })
+  expect(await loadReviewerCatalog(catalogHost({ 'remote.models': { catalog: async () => ({ ok: false }) }, 'remote.session': { modelCatalog: legacy } }))).toEqual({ ok: false })
+  expect(legacy).not.toHaveBeenCalled()
+})
 it('handles a rejected model RPC without choosing a working model or clearing configuration', async () => {
-  expect(await loadReviewerCatalog({ session: { modelCatalog: async () => { throw new Error('offline') } } })).toEqual({ ok: false })
-  expect(await loadReviewerCatalog({ session: { modelCatalog: async () => ({ ok: true, value: catalog }) } })).toEqual({ ok: true, value: catalog })
+  expect(await loadReviewerCatalog(catalogHost({ 'remote.session': { modelCatalog: async () => { throw new Error('offline') } } }))).toEqual({ ok: false })
+  expect(await loadReviewerCatalog(catalogHost({ 'remote.session': { modelCatalog: async () => ({ ok: true, value: catalog }) } }))).toEqual({ ok: true, value: catalog })
 })

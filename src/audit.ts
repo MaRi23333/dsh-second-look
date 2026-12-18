@@ -109,6 +109,9 @@ export function isUnmarkedHostVersion(version: string): boolean {
   // append option, and that must fail open into the probe instead.
   const rc02 = /^0\.2\.(\d+)-/.exec(v)
   if (rc02 !== null) return Number(rc02[1]) >= 0
+  // 0.3.0-rc.2 accepts autoReview/* but drops the ignorable marker.
+  // Probing the live log would leave an event that can prevent replay.
+  if (/^0\.3\.\d+(?:-.*)?$/.test(v)) return true
   return false
 }
 

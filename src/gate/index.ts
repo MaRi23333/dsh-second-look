@@ -1,3 +1,6 @@
+import { executionTarget, type ExecutionTarget } from './target.ts'
+import { nativeExemption, type ToolRegistrationRecord } from './native.ts'
+import { evaluatePatchTargets, resolvePatchPaths, type InspectedPatchFile } from './patch-targets.ts'
 import { localizeGap } from '../change/gap-locale.ts'
 import { withDeadline } from '../deadline.ts'
 import { isGateControlPath } from '../protected-paths.ts'
@@ -57,6 +60,7 @@ import { argsDigest, SettlementMap, type DecidedBy, type ExecutionIdentity } fro
 import { shouldGate, presetForTier, tierFromPreset, type PermissionPresetsLike } from './preset.ts'
 import { relayAskToParent, type AskRelayResult, type ParentAgentLike } from './ask-relay.ts'
 import {
+  BATCH_MAX_FILE_BYTES,
   collectFullBatch,
   boundBatchEvidence,
   collectGitDiff,
@@ -85,9 +89,15 @@ export interface ExecLike {
   readonly arguments: unknown
   readonly agent?: AgentLike | undefined
   readonly signal?: AbortSignal | undefined
-  /** Step admission supplied by hosts with conditional tool registration. */
+  /** Step admission supplied by hosts with conditional tool registration (0.2.2 `toolSet`, 0.3 `toolStep`). */
   readonly toolSet?: unknown
-  /** Present on PTC inner dispatches (T00 run5/run6). */
+  readonly toolStep?: unknown
+  /** Resolved definition / binding schema attached directly on `ToolExecution` in DSH 0.3+. */
+  readonly definition?: ToolDeclaration | undefined
+  readonly schema?: ToolDeclaration | undefined
+  /** Non-local execution host target attached by `@deepseek-ai/dsh-tool-exec-host` in DSH 0.3+. */
+  readonly host?: { readonly id?: unknown; readonly cwd?: unknown } | undefined
+  /** Present on PTC inner dispatches (T00 run5/run6; carries `parent.host` in DSH 0.3+). */
   readonly parent?: unknown
 }
 
@@ -120,7 +130,33 @@ export interface ToolsSeam {
   register?(tool: unknown): () => void
   get?(name: string, agent?: AgentLike): ToolDeclaration | undefined
   executable?(name: string, agent?: AgentLike, toolSet?: unknown): ToolDeclaration | undefined
+  registrationOf?(name: string, scope?: unknown): ToolRegistrationRecord | undefined
 }
+
+function isToolDeclarationLike(value: unknown): value is ToolDeclaration {
+  if (value === null || typeof value !== 'object') return false
+  const record = value as { readonly description?: unknown; readonly parameters?: unknown }
+  return typeof record.description === 'string'
+    && record.parameters !== null
+    && typeof record.parameters === 'object'
+    && !Array.isArray(record.parameters)
+}
+
+function resolveToolDeclaration(seam: GateSeamsLike, exec: ExecLike): ToolDeclaration | undefined {
+  if (exec.definition !== undefined) return isToolDeclarationLike(exec.definition) ? exec.definition : undefined
+  if (exec.schema !== undefined) return isToolDeclarationLike(exec.schema) ? exec.schema : undefined
+  try {
+    if (typeof seam.tools.executable === 'function') {
+      return seam.tools.executable(exec.name, exec.agent, exec.toolSet)
+    }
+    // 0.3 get() is not step-scoped. Never substitute a different registration.
+    if (exec.toolStep !== undefined) return undefined
+    return seam.tools.get?.(exec.name, exec.agent)
+  } catch {
+    return undefined
+  }
+}
+
 
 /** The event/tool seams the gate wires into (the host context, or a test bus). */
 export interface GateSeamsLike {
@@ -279,15 +315,18 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
   const decisions = new Map<string, GateDecision>()
   const feedback = new Map<string, string>()
   const callSessions = new Map<string, Session>()
+  const callTargets = new Map<string, ExecutionTarget & { mayChange: boolean }>()
+  const coverageGaps = new Map<string, Set<string>>()
+  let finalizeTool: ReturnType<typeof buildFinalizeTool> | undefined
   const tiers = new Map<string, ReviewTier>()
   const inFlight = new Map<AbortController, string>()
   const disposes: (() => void)[] = []
   // T05 change review: observed write/edit targets, the batch ledger (content
   // verified reuse) and the explicit per-action user allows.
-  interface ChangeScope { observed: Set<string>; ledger: BatchLedger; userAllowed: string[]; gaps: string[] }
+  interface ChangeScope { observed: Set<string>; ledger: BatchLedger; userAllowed: string[]; gaps: string[]; acted?: boolean }
   const changeScopes = new Map<string, ChangeScope>()
-  const changesOf = (sessionId: string, cwd?: string): ChangeScope => {
-    const key = JSON.stringify([sessionId, cwd ?? ''])
+  const changesOf = (sessionId: string, cwd?: string, unverifiedTarget?: string): ChangeScope => {
+    const key = JSON.stringify([sessionId, cwd ?? '', unverifiedTarget])
     let scope = changeScopes.get(key)
     if (!scope) { scope = { observed: new Set(), ledger: new BatchLedger(), userAllowed: [], gaps: [] }; changeScopes.set(key, scope) }
     return scope
@@ -361,6 +400,23 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
     if (!session) return undefined
     const workingDirectory = ctx.get('workingDirectory') as { get?(session: Session): string } | undefined
     return workingDirectory?.get?.(session) ?? session.header.cwd
+  }
+  const targetOf = (exec: ExecLike, definition = exec.definition ?? exec.schema): ExecutionTarget => {
+    const session = exec.agent?.session
+    const working = ctx.get('workingDirectory') as { host?(session: Session): unknown } | undefined
+    return executionTarget(exec, cwdOf(session), session && working?.host?.(session),
+      exec.name === 'terminal_send' ? ctx.get('terminals') : undefined, definition)
+  }
+  const gapsOf = (id: string, cwd: string | undefined): string[] => {
+    const gaps = [...coverageGaps.get(id) ?? []]
+    for (const [key, scope] of changeScopes) {
+      const [session, dir] = JSON.parse(key) as string[]
+      if (session === id && dir !== cwd && scope.acted) {
+        gaps.push('changes in another working directory are outside this report')
+        break
+      }
+    }
+    return gaps
   }
   const activeAgent = (id: string): AgentLike | undefined => {
     const agents = ctx.get('agents') as { get?(id: string): AgentLike | undefined } | undefined
@@ -456,10 +512,14 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
     settlement.invalidateSession(id, 'session disposed')
     disclosureLedger.invalidateSession(id)
     sessionsById.delete(id); agentsById.delete(id); tiers.delete(id)
+    coverageGaps.delete(id)
     for (const key of changeScopes.keys()) if ((JSON.parse(key) as string[])[0] === id) changeScopes.delete(key)
   }) as never))
 
-  const identityOf = (exec: ExecLike, sessionId: string, tier: ReviewTier): ExecutionIdentity => ({
+  const identityOf = (exec: ExecLike, sessionId: string, tier: ReviewTier,
+    target: ExecutionTarget, definition: ToolDeclaration | undefined): ExecutionIdentity => ({
+    targetKey: target.key,
+    definition: exec.definition ?? exec.schema ?? (definition as { execute?: unknown } | undefined)?.execute,
     token: exec.token,
     callId: callKeyOf(exec),
     rootCallId: exec.rootCallId === undefined ? undefined : String(exec.rootCallId),
@@ -615,7 +675,10 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
     const sessionId = session?.id === undefined ? '' : String(session.id)
     gateSessionsSeen.add(sessionId)
     const tier = tierOf(sessionId)
-    const identity = identityOf(exec, sessionId, tier)
+    const definition = resolveToolDeclaration(seam, exec)
+    let target = targetOf(exec, definition)
+    const identity = identityOf(exec, sessionId, tier, target, definition)
+
     const isDisclosureCurrent = disclosureLedger.captureSession(sessionId)
     settlement.record(identity)
     if (session) callSessions.set(identity.callId, session)
@@ -632,9 +695,21 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
         decisions.delete(identity.callId)
       }, { once: true })
     }
-    const { classification, action } = await classifyExec(exec, session, tier, identity.configVersion, targetFs, config.verifiedMcpTools, cwdOf(session))
+    if (!target.gap && target.cwd && target.cwd !== cwdOf(session)) {
+      const probe = await inspectFileTarget(targetFs, target.cwd, cwdOf(session), exec.signal)
+      if (probe.kind !== 'ready' || probe.evidence.workspaceRelation !== 'inside' || probe.evidence.kind !== 'directory') {
+        target = { ...target, gap: 'execution directory unavailable' }
+      }
+    }
+    const { classification, action, rawPaths, incomplete } = await classifyExec(exec, session, tier,
+      identity.configVersion, targetFs, config.verifiedMcpTools, target, exec.name === 'apply_patch' ? ctx.get('fs') : undefined)
+    const gap = target.gap ?? (incomplete ? 'patch file identity or coverage incomplete' : undefined)
+    const mayChange = !['read', 'meta', 'network'].includes(action.effect)
+    callTargets.set(identity.callId, { ...target, mayChange, ...gap ? { gap } : {} })
+    const ownFinalize = exec.name === 'second_look_finalize' && finalizeTool !== undefined && definition === finalizeTool
+    const verified = classification.disposition === 'exempt' && !gap
+      && (ownFinalize || await nativeExemption(ctx, seam.tools, exec, definition, tier))
     if (session !== undefined) sessionsById.set(sessionId, session)
-    const scope = changesOf(sessionId, action.cwd)
     const rule = config.riskRules.find(rule => rule.regex.test(rule.field === 'toolName' ? exec.name
       : rule.field === 'arguments' ? JSON.stringify(exec.arguments) : classification.reasons.join('; ')))
     const explicitPolicy = rule?.policy ?? config.toolsPolicy.overrides[exec.name]
@@ -650,7 +725,7 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
       decisions.set(identity.callId, { kind: 'ask_user', reason: t('当前规则要求由你确认', 'Explicit policy requires a human decision'), decidedBy: 'human' })
       return { kind: 'ask', reason: `${prefix()} ${t('当前规则要求由你确认', 'Explicit policy requires a human decision')}` }
     }
-    const isFinalize = exec.name === 'second_look_finalize' && tier === 'strict'
+    const isFinalize = ownFinalize && tier === 'strict'
     const extraReasons: string[] = []
     if (classification.signals.includes('sensitive-candidate')) {
       // Sensitive READ: the review request discloses the destination (main
@@ -665,10 +740,13 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
           + ' — allow only if that disclosure to that destination is acceptable; other scenarios need separate review',
       )
     }
-    if (action.effect === 'write' || action.effect === 'edit' || (action.effect === 'execute' && action.subOperation === 'shell')) {
-      for (const target of action.targets) scope.observed.add(target.rawPath)
+    if (!target.gap && (action.effect === 'write' || action.effect === 'edit' || action.effect === 'delete' || (action.effect === 'execute' && action.subOperation === 'shell'))) {
+      const scope = changesOf(sessionId, action.cwd)
+      // The pre-execution probe limit must not truncate a multi-file patch
+      // in the observed batch. Collection applies its own budget and reports gaps.
+      for (const path of rawPaths) scope.observed.add(path)
     }
-    if (classification.disposition === 'exempt' && !isFinalize && explicitPolicy !== 'ai') {
+    if (verified && !isFinalize && explicitPolicy !== 'ai') {
       settlement.settle(identity.callId, exec.name, 'allowed-once', 'exempt')
       logDecision(identity, tier, '-', 'exempt', t(classification.reasons.includes('ordinary in-workspace file edit') ? '工作区内普通文件修改，直接放行' : '普通读取或状态操作，直接放行', classification.reasons.join('; ')))
       return { kind: 'allow' }
@@ -687,21 +765,18 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
     if (exec.signal?.aborted) reviewAbort.abort()
     try {
       const events = sessionEvents(session)
-      const isInputCurrent = captureReviewInput(exec.agent, events)
+      const currentInput = captureReviewInput(exec.agent, events)
+      const isInputCurrent = () => currentInput() && targetOf(exec, definition).key === target.key
       if (!isInputCurrent()) {
         return routeReviewResult(exec, identity, session, {
           resolution: { fallback: 'cancelled', error: inputChanged() },
           tier, rounds: 0, promptVersion: tierPromptVersion(tier, config.tiers[tier]),
         }, isInputCurrent)
       }
-      // The registry resolves the calling scope, including scoped shadows.
-      // Newer hosts also expose the current step's admitted registrations.
-      const definition = seam.tools.executable === undefined
-        ? seam.tools.get?.(exec.name, exec.agent)
-        : seam.tools.executable(exec.name, exec.agent, exec.toolSet)
-      const reasons = tier === 'daily' && action.effect === 'unknown'
+      const reasons = classification.disposition === 'exempt' || (tier === 'daily' && action.effect === 'unknown')
         ? ['assess the effects and scope of the requested action']
         : classification.reasons
+      const subagentParentId = session?.header?.origin === 'subagent' ? session.header.parentSession : undefined
       const request: ReviewRequest = {
         toolName: exec.name,
         callId: CallId(identity.callId),
@@ -710,7 +785,7 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
           description: definition.description,
           parameters: definition.parameters,
         },
-        cwd: action.cwd,
+        cwd: target.cwd ?? '(execution directory unverified)',
         reason: [...reasons, ...extraReasons].join('; '),
         signal: reviewAbort.signal,
         agent: { session: session as Session },
@@ -718,21 +793,25 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
           name: exec.name,
           callId: identity.callId,
           arguments: exec.arguments,
-          targetPaths: action.targets.filter(target => target.scope === 'inside' && !isSensitivePathText(target.rawPath))
+          sameTarget: id => !gap && settlement.sameTarget(id, sessionId, target.key),
+          targetPaths: gap ? [] : action.targets.filter(target => target.scope === 'inside' && !isSensitivePathText(target.rawPath))
             .map(target => target.rawPath),
-          parentSessionId: session?.header.parentSession,
+          parentSessionId: subagentParentId,
         }),
       }
       const budget = config.tiers[tier].totalTimeoutMs
       const reviewed = await withDeadline<{ result: Awaited<ReturnType<typeof runReviewWithEvidence>>; batch?: BatchContext | undefined }>(budget, reviewAbort.signal,
         async signal => {
-          const batch = tier === 'strict' && (action.effect === 'execute' || action.effect === 'delegate' || isFinalize)
+          const batch = !gap && tier === 'strict' && (action.effect === 'execute' || action.effect === 'delegate' || isFinalize)
             ? await collectBatchFor(action, signal, tier, identity.configVersion) : undefined
           signal.throwIfAborted()
-          const hostFacts = await pluginManagementEvidence(exec.name, exec.arguments,
-            exec.name === 'plugin_manager' ? ctx.get('pluginManager') as Parameters<typeof pluginManagementEvidence>[2] : undefined)
+          const hostFacts = !gap
+            ? await pluginManagementEvidence(exec.name, exec.arguments,
+              exec.name === 'plugin_manager' ? ctx.get('pluginManager') as Parameters<typeof pluginManagementEvidence>[2] : undefined)
+            : ['Execution target: ' + gap + '. Local filesystem probes are unavailable.']
+          const facts = isFinalize ? [...hostFacts, ...gapsOf(sessionId, target.cwd)] : hostFacts
           signal.throwIfAborted()
-          const result = await runInReviewScope(() => runReviewWithEvidence(ctx, { ...config, language: language.get() }, { ...request, signal, hostFacts }, reviewerSessions, { fs }, {
+          const result = await runInReviewScope(() => runReviewWithEvidence(ctx, { ...config, language: language.get() }, { ...request, signal, hostFacts: facts }, reviewerSessions, { fs: gap ? undefined : fs }, {
             tier, ...batch === undefined ? {} : { batch: batch.section },
           }))
           return { result, batch }
@@ -808,7 +887,10 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
     const isSubagent = session?.header?.origin === 'subagent'
     let resolution = identity.configVersion !== configVersionOf(config, tierOf(identity.sessionId))
       ? { fallback: 'cancelled' as const, error: t('等待裁决时审核设置已改变，请按当前设置重试', 'review settings changed while awaiting the verdict; retry under current settings') }
-      : !isInputCurrent() ? { fallback: 'cancelled' as const, error: inputChanged() } : result.resolution
+      : !isInputCurrent() ? { fallback: 'cancelled' as const,
+        error: targetOf(exec, resolveToolDeclaration(seam, exec)).key !== identity.targetKey
+          ? t('执行宿主或目录已改变，旧审核已失效', 'Execution host or directory changed during review')
+          : inputChanged() } : result.resolution
     if (!isReviewFailure(resolution)) {
       resolution = { ...resolution, reason: redactReviewEvidence(resolution.reason),
         ...(resolution.question === undefined ? {} : { question: redactReviewEvidence(resolution.question) }) }
@@ -981,7 +1063,8 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
     // pardon (task §T05). Recorded for the finalize report.
     if (outcome === 'allowed-once') {
       const session = req.agent?.session ?? callSessions.get(callId)
-      const scope = changesOf(String(session?.id ?? ''), cwdOf(session))
+      const target = callTargets.get(callId)
+      const scope = changesOf(String(session?.id ?? ''), target?.cwd, target?.gap ? target.key : undefined)
       scope.userAllowed.unshift(`${req.toolName} ${callId} (${t('用户批准，仅限此次操作', 'human, this action only')})`)
       if (scope.userAllowed.length > 100) scope.userAllowed.length = 100
       // A sensitive read settled by a HUMAN: the content grant records the
@@ -1010,17 +1093,29 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
   disposes.push(seam.tools.guard((exec: ExecLike): string | undefined => {
     const session = exec.agent?.session
     const sessionId = session?.id === undefined ? '' : String(session.id)
-    const identity = identityOf(exec, sessionId, tierOf(sessionId))
+
     // 终审 §3b: once an execution was RECORDED under the gate, the guard
     // enforces its settlement even if the preset switched mid-flight —
     // otherwise a social-engineered preset flip would execute with no
     // credentials at all.
-    if (!shouldGate(presets(), session, parentOf(exec.agent)) && !settlement.has(identity.callId)) return undefined
+    if (!shouldGate(presets(), session, parentOf(exec.agent)) && !settlement.has(callKeyOf(exec))) return undefined
+    const definition = resolveToolDeclaration(seam, exec)
+    const identity = identityOf(exec, sessionId, tierOf(sessionId), targetOf(exec, definition), definition)
     if (!healthy) {
       logDecision(identity, tierOf(sessionId), '-', 'guard-blocked', unhealthyReason ?? t('审核服务异常', 'gate unhealthy'))
       return `${prefix()} ${t('执行拦截：审核服务异常，操作未执行', 'Guard: review service unhealthy; action not executed')}（${unhealthyReason ?? t('未知原因', 'unknown')}）`
     }
     const verdict = settlement.verifyAndConsume(identity, language.get())
+    const target = callTargets.get(identity.callId)
+    if (verdict.ok && target?.mayChange) {
+      if (target.gap) {
+        const gaps = coverageGaps.get(sessionId) ?? new Set<string>()
+        gaps.add(target.gap)
+        coverageGaps.set(sessionId, gaps)
+      } else {
+        changesOf(sessionId, target.cwd).acted = true
+      }
+    }
     if (!verdict.ok) logDecision(identity, tierOf(sessionId), '-', 'guard-blocked', verdict.reason)
     return verdict.ok ? undefined : `${prefix()} ${t('执行拦截', 'Guard')}：${verdict.reason}`
   }))
@@ -1057,6 +1152,7 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
     }
     settlement.invalidate(callId, 'execution completed')
     callSessions.delete(callId)
+    callTargets.delete(callId)
     decisions.delete(callId)
     anonymousCallKeys.delete(exec.token)
     const text = feedback.get(callId)
@@ -1119,7 +1215,8 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
       ? t('尚未配置（审核转人工确认）', 'unconfigured (reviews fail closed to a human)')
       : `${config.reviewerModelProvider}/${config.reviewerModel}`,
     batchPending: [...changeScopes.values()].flatMap(scope => [...scope.observed]),
-    batchGaps: [...changeScopes.values()].flatMap(scope => scope.gaps.map(gap => localizeGap(gap, language.get()))),
+    batchGaps: [...[...changeScopes.values()].flatMap(scope => scope.gaps),
+      ...[...coverageGaps.values()].flatMap(gaps => [...gaps])].map(gap => localizeGap(gap, language.get())),
     disclosures: disclosureLedger.size,
     outboundEvents: [...outboundEvents],
     auditDegraded: auditLog.degraded,
@@ -1203,7 +1300,7 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
   // ---- finalize tool (T05): delivery-time report; the host has no end hook,
   // so the tool description instructs the agent to call it before delivering.
   if (typeof seam.tools.register === 'function') {
-    disposes.push(seam.tools.register(buildFinalizeTool({
+    finalizeTool = buildFinalizeTool({
       language: () => language.get(),
       fs,
       observedPaths: new Set(),
@@ -1216,18 +1313,22 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
       resolve: (exec) => {
         const scopeSession = (exec as ExecLike).agent?.session
         const scopeId = scopeSession?.id === undefined ? '' : String(scopeSession.id)
-        const scope = changesOf(scopeId, cwdOf(scopeSession))
+        const target = targetOf(exec as ExecLike)
+        const cwd = target.gap ? undefined : target.cwd
+        const scope = changesOf(scopeId, target.cwd, target.gap ? target.key : undefined)
         return {
           enabled: shouldGate(presets(), scopeSession, parentOf((exec as ExecLike).agent)) && tierOf(scopeId) === 'strict',
           observedPaths: scope.observed,
           ledger: scope.ledger,
           tier: tierOf(scopeId),
           configVersion: configVersionOf(config, tierOf(scopeId)),
-          cwd: cwdOf(scopeSession),
+          cwd,
+          coverageGaps: [...new Set([...gapsOf(scopeId, cwd), ...(target.gap ? [target.gap] : [])])],
           userAllowedActions: [...scope.userAllowed],
         }
       },
-    })))
+    })
+    disposes.push(seam.tools.register(finalizeTool))
   }
 
   return {
@@ -1242,6 +1343,8 @@ export function mountGate(ctx: Context, baseConfig: ResolvedConfig, deps: GateDe
       changeScopes.clear()
       decisions.clear()
       callSessions.clear()
+      callTargets.clear()
+      coverageGaps.clear()
       feedback.clear()
       for (const dispose of disposes) {
         try {
@@ -1278,32 +1381,66 @@ async function classifyExec(
   session: Session | undefined,
   tier: ReviewTier,
   configVersion: string,
-  targetFs: TargetFileSystem<string>,
-  verifiedMcpTools?: Record<string, string> | undefined,
-  currentCwd?: string | undefined,
-): Promise<{ classification: Classification; action: UnifiedAction }> {
+  targetFs: TargetFileSystem<string> & Partial<Pick<ProbeFileSystem, 'readText'>>,
+  verifiedMcpTools: Record<string, string> | undefined,
+  execution: ExecutionTarget,
+  files: unknown,
+): Promise<{ classification: Classification; action: UnifiedAction; rawPaths: readonly string[]; incomplete: boolean }> {
   const recognized = recognizeCall(exec.name, exec.arguments, {
     // 终审 §6: the verified-adapter mapping is CONFIGURED here — without a
     // config entry every MCP tool stays review-class (fail-closed).
     verifiedMcpTools: verifiedMcpTools as never,
   })
-  const cwd = currentCwd ?? session?.header?.cwd
+  const cwd = execution.gap ? undefined : execution.cwd
+  const resolved = recognized.patch && cwd
+    ? await resolvePatchPaths(files, recognized.patch, cwd, MAX_INSPECTED_TARGETS, exec.signal) : undefined
   const isPtcInner = exec.parent !== undefined
   const targets: ActionTarget[] = []
+  const inspectedByPath = new Map<string, InspectedPatchFile>()
   for (const rawPath of recognized.rawPaths.slice(0, MAX_INSPECTED_TARGETS)) {
+    if (!cwd || resolved?.unresolved.has(rawPath)) {
+      // Non-local execution hosts own their own filesystem; never exempt a
+      // remote read or write based on a local path probe.
+      targets.push({ rawPath, scope: 'unknown' })
+      continue
+    }
     try {
-      const probe = await inspectFileTarget(targetFs, rawPath, cwd, exec.signal)
-      targets.push(targetFromEvidence(rawPath, probe))
+      const probe = await inspectFileTarget(targetFs, exec.name === 'terminal_open' ? '.' : rawPath, cwd, exec.signal)
+      const target = targetFromEvidence(rawPath, probe)
+      targets.push(target)
+      inspectedByPath.set(rawPath, { probe, target })
     } catch {
       targets.push({ rawPath, scope: 'unknown' })
     }
   }
+  const evaluated = recognized.patch && cwd && resolved
+    ? await evaluatePatchTargets(recognized.patch, resolved, inspectedByPath, targetFs, cwd, BATCH_MAX_FILE_BYTES, exec.signal)
+    : undefined
+  const patchInfo = evaluated?.patch ?? recognized.patch
+  const baseSignals = [...recognized.signals]
+  if (
+    (execution.gap !== undefined && (recognized.effect === 'read' || recognized.effect === 'write' || recognized.effect === 'edit' || recognized.effect === 'delete'))
+    || recognized.rawPaths.length > MAX_INSPECTED_TARGETS
+  ) {
+    if (!baseSignals.includes('scope-unknown')) baseSignals.push('scope-unknown')
+  }
+  if (
+    !execution.gap
+    && (recognized.effect === 'write' || recognized.effect === 'edit' || recognized.effect === 'delete')
+    && recognized.rawPaths.some(target => isGateControlPath(target, cwd))
+    && !baseSignals.includes('system-change')
+  ) {
+    baseSignals.push('system-change')
+  }
+  const subagentParentId = session?.header?.origin === 'subagent' && session.header.parentSession !== undefined
+    ? String(session.header.parentSession)
+    : undefined
   const action: UnifiedAction = {
     callId: callKeyOf(exec),
     rootCallId: exec.rootCallId === undefined ? undefined : String(exec.rootCallId),
     isPtcInner,
     sessionId: session?.id === undefined ? '' : String(session.id),
-    parentSessionId: session?.header?.parentSession === undefined ? undefined : String(session.header.parentSession),
+    parentSessionId: subagentParentId,
     origin: originOf(exec.name, isPtcInner),
     toolName: exec.name,
     arguments: exec.arguments,
@@ -1313,8 +1450,9 @@ async function classifyExec(
     effect: recognized.effect,
     subOperation: recognized.subOperation,
     targets,
-    signals: (recognized.effect === 'write' || recognized.effect === 'edit') && recognized.rawPaths.some(target => isGateControlPath(target, cwd))
-      ? [...recognized.signals, 'system-change'] : recognized.signals,
+    signals: baseSignals,
   }
-  return { classification: classifyAction(action, tier), action }
+  return { classification: classifyAction(action, tier, patchInfo), action,
+    rawPaths: resolved?.observed ?? recognized.rawPaths,
+    incomplete: (resolved?.incomplete ?? false) || (evaluated?.incomplete ?? false) }
 }

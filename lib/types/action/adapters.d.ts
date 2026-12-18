@@ -8,6 +8,7 @@
  * which the classifier always sends to review.
  */
 import type { ActionEffect, ActionOrigin, RiskSignal } from './types.js';
+import { type PatchOp } from './patch-engine.js';
 /** What the adapter extracts from one call's arguments. */
 export interface RecognizedCall {
     readonly effect: ActionEffect;
@@ -18,6 +19,8 @@ export interface RecognizedCall {
     readonly signals: readonly RiskSignal[];
     /** For shell calls: the command text (evidence, redacted before review). */
     readonly commandText?: string;
+    /** Local classification only. Do not serialize patch data into model requests. */
+    readonly patch?: ParsedApplyPatch;
 }
 export interface RecognizeOptions {
     /**
@@ -27,6 +30,34 @@ export interface RecognizeOptions {
      */
     readonly verifiedMcpTools?: Readonly<Record<string, ActionEffect>>;
 }
+export interface ParsedPatchTargetStat {
+    readonly kind: 'add' | 'update' | 'delete';
+    readonly removedBytes: number;
+    /** UTF-8 byte length of the LF-normalized original file when impact was computed from actual matching. */
+    readonly basisBytes?: number | undefined;
+    /** True iff actual matched impact against the target file was reliably computed. */
+    readonly verifiedImpact?: boolean | undefined;
+    /** True iff the resulting file has no non-whitespace content (for add-empty or verified update clear). */
+    readonly emptyResult: boolean;
+    /** True iff an Add op targets an existing file in this patch. */
+    readonly hasAdd?: boolean | undefined;
+}
+export interface ParsedApplyPatch {
+    readonly valid: boolean;
+    readonly rawPaths: readonly string[];
+    readonly byPath: ReadonlyMap<string, ParsedPatchTargetStat>;
+    readonly hasDeleteOrMove: boolean;
+    readonly allAdd: boolean;
+    readonly anyEmptyContent: boolean;
+    readonly ops: readonly PatchOp[];
+}
+/**
+ * Parse a DSH 0.3 `apply_patch` payload without touching the filesystem.
+ * This pure syntax pass never estimates update impact from patch text:
+ * update targets start `verifiedImpact: false` until actual host matching is
+ * simulated against the target file (`src/gate/patch-targets.ts`).
+ */
+export declare function parseApplyPatchInput(patch: string): ParsedApplyPatch;
 /**
  * Recognize one tool call.
  * @param toolName - the registered tool name.

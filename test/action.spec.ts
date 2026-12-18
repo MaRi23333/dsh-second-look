@@ -103,6 +103,28 @@ describe('classification (T02 acceptance)', () => {
     expect(big.signals).toContain('important-replacement')
   })
 
+  it('fails closed on apply_patch updates until actual impact is verified, then applies byte thresholds', () => {
+    const input = ['*** Begin Patch', '*** Update File: src/a.ts', '@@', '-a', '*** End Patch'].join('\n')
+    const target = insideFile(true, 100)
+    const unverified = classifyAction(action('apply_patch', { input }, 'daily', target))
+    expect(unverified.disposition).toBe('review')
+    expect(unverified.signals).toContain('scope-unknown')
+    const parsed = recognizeCall('apply_patch', { input }).patch
+    expect(parsed).toBeDefined()
+    if (parsed === undefined) return
+    const verified = (removedBytes: number, emptyResult = false) => classifyAction(
+      action('apply_patch', { input }, 'daily', target), 'daily',
+      { ...parsed, byPath: new Map([['src/a.ts', { kind: 'update', removedBytes, basisBytes: 100, emptyResult, verifiedImpact: true }]]) },
+    )
+    expect(verified(10).disposition).toBe('exempt')
+    const heavy = verified(50)
+    expect(heavy.disposition).toBe('review')
+    expect(heavy.signals).toContain('important-replacement')
+    const cleared = verified(100, true)
+    expect(cleared.disposition).toBe('review')
+    expect(cleared.signals).toContain('mass-clear')
+  })
+
   it('routes sensitive naming to review but never denies it', () => {
     const sensitive = classifyAction(action('read', { file_path: '/srv/.env' }, 'daily', insideFile(true)))
     expect(sensitive.disposition).toBe('review')

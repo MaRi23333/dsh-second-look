@@ -1,3 +1,4 @@
+import { type ToolRegistrationRecord } from './native.js';
 /**
  * Modified for dsh-second-look, 2026-10-31 (original work; T04).
  *
@@ -52,9 +53,18 @@ export interface ExecLike {
     readonly arguments: unknown;
     readonly agent?: AgentLike | undefined;
     readonly signal?: AbortSignal | undefined;
-    /** Step admission supplied by hosts with conditional tool registration. */
+    /** Step admission supplied by hosts with conditional tool registration (0.2.2 `toolSet`, 0.3 `toolStep`). */
     readonly toolSet?: unknown;
-    /** Present on PTC inner dispatches (T00 run5/run6). */
+    readonly toolStep?: unknown;
+    /** Resolved definition / binding schema attached directly on `ToolExecution` in DSH 0.3+. */
+    readonly definition?: ToolDeclaration | undefined;
+    readonly schema?: ToolDeclaration | undefined;
+    /** Non-local execution host target attached by `@deepseek-ai/dsh-tool-exec-host` in DSH 0.3+. */
+    readonly host?: {
+        readonly id?: unknown;
+        readonly cwd?: unknown;
+    } | undefined;
+    /** Present on PTC inner dispatches (T00 run5/run6; carries `parent.host` in DSH 0.3+). */
     readonly parent?: unknown;
 }
 /** The structural agent handle on an execution. */
@@ -93,6 +103,7 @@ export interface ToolsSeam {
     register?(tool: unknown): () => void;
     get?(name: string, agent?: AgentLike): ToolDeclaration | undefined;
     executable?(name: string, agent?: AgentLike, toolSet?: unknown): ToolDeclaration | undefined;
+    registrationOf?(name: string, scope?: unknown): ToolRegistrationRecord | undefined;
 }
 /** The event/tool seams the gate wires into (the host context, or a test bus). */
 export interface GateSeamsLike {

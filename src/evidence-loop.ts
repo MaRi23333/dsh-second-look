@@ -36,8 +36,8 @@ function isAborted(signal: AbortSignal | undefined): boolean {
 
 /** Execution-side dependencies of the loop (the probe surface and the clock). */
 export interface EvidenceLoopDeps {
-  /** The restricted probe filesystem (see `createNodeProbeFs`). */
-  readonly fs: ProbeFileSystem
+  /** No local probe filesystem is supplied for executions on another host. */
+  readonly fs: ProbeFileSystem | undefined
   /** Injectable clock for tests; defaults to `Date.now`. */
   readonly now?: () => number
 }
@@ -173,12 +173,16 @@ async function runEvidenceLoop(
  * never silent absence.
  */
 async function runProbeGuarded(
-  fs: ProbeFileSystem,
+  fs: ProbeFileSystem | undefined,
   probeRequest: Parameters<typeof runProbe>[1],
   request: ReviewRequest,
   settings: TierSettings,
 ): Promise<ProbeResult> {
   try {
+    if (fs === undefined) return {
+      ok: false, text: '',
+      disclosures: [{ kind: 'omitted', detail: 'Local probes cannot verify files for this execution target or directory.' }],
+    }
     return await runProbe(fs, probeRequest, {
       workspaceRoot: request.cwd ?? request.agent.session.header.cwd,
       maxOutputChars: settings.maxEvidenceCharsPerItem,

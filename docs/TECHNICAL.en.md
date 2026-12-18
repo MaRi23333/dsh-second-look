@@ -2,13 +2,25 @@
 
 [Back to the overview](../README.en.md) · [简体中文](TECHNICAL.zh-CN.md)
 
-DSH `>=0.2.1-rc.5 <0.3.0-0` · Node.js `^22.19.0 || >=24.0.0` · `dsh-second-look@0.1.6`
+`dsh-second-look@0.1.7` · Node.js `^22.19.0 || >=24.0.0`
+
+The host and Web client were tested on DSH `0.3.0-rc.4`, with regression checks on `0.2.1-rc.5` and `0.2.2-rc.5`. Second Look uses the available tool declaration and model catalog APIs. Installation and activation have no DSH version ceiling.
+
+Before exempting routine reads and ordinary edits, Second Look checks the dispatched definition and parameter contract. Its own `second_look_finalize` is exempt by rule only in Routine review. When the host exposes per-registration provenance, both tiers verify the registration record and active fiber, and where agent presets are supported also compare the definition, active fiber and lease scope with the preset; a shadowed tool, mismatched source, global fallback or changed contract goes to review. Without per-registration provenance, Enhanced review sends these calls to the reviewer model. Routine review trusts plugins installed by the user in the active preset (active global loader entries on older hosts) and checks the active official module, tool name, contract and scope. The specific registrant cannot be verified in this case; detectable agent shadows and preset-to-global fallbacks go to review. An unfamiliar name alone does not trigger manual confirmation.
+
+Second Look simulates `apply_patch` operations sequentially against the host's actual matching rules per host file identity (`targetKey`) and computes impact from the resulting before/after lines, so edits under `a.txt` and `./a.txt` count together when both resolve to the same file; loose whitespace, Unicode-punctuation matches and CRLF line endings are measured by actual matched lines. Before execution it inspects up to 8 distinct local paths. Exceeding that limit, failing to verify file identity or failing to compute actual impact reliably sends the entire call for review. Delivery checks retain paths beyond the limit, apply a separate collection budget and report gaps.
+
+Actual impact is measured from the line bytes removed by the simulated result rather than estimated from the patch text: clearing an existing non-empty file signals `mass-clear`, replacing most of its content signals `important-replacement`, and adding over an existing non-empty file is reviewed as an overwrite. Small edits and writes to verified empty files remain eligible for exemption. If impact cannot be verified safely, the call goes to review without a claim that the file is cleared. Remote actions never use local files at matching paths for exemptions or follow-up evidence.
+
+Approvals bind to the tool definition, execution host and working directory. A detectable change before dispatch invalidates the approval. Explicit or inherited remote targets and persistent terminals with no known current directory cannot use the local session directory for evidence. Enhanced delivery checks report gaps for those operations even after switching back to the local machine.
+
+On DSH 0.3, see **Settings → Second Look → Approval history** for review details. Second Look keeps native approval events and avoids adding custom events that could interfere with session recovery.
 
 ## How It Works
 
 - **Two Per-Session Review Tiers**: Selected per conversation from the composer permission menu. Subagents use their parent session’s review settings. Switching tiers cancels pending reviews and invalidates cached approvals for the session and its descendants.
-  - **Routine review** (preset ID `second-look-daily`): Allows routine reads, ordinary new-file writes, and ordinary writes to verified empty files by rule. Whole-file overwrites of existing non-empty files are reviewed; high-risk deletions, critical overwrites, suspicious shell commands, and apparent credential exfiltration are sent to the reviewer model, with up to 1 read-only evidence round.
-  - **Enhanced review** (preset ID `second-look-strict`): Adds inspection of file diffs, scripts, outbound network actions, and persistence mechanisms, with up to 3 read-only evidence rounds plus file-batch code review before execution and before delivery.
+  - **Routine review** (preset ID `second-look-daily`): Prioritizes low interruption. Allows routine reads, ordinary small edits, ordinary new-file writes, and ordinary writes to verified empty files by rule after contract, preset-scope, and official-module checks (per-registration provenance is still verified strictly when the host exposes it). Large patches or patches with impact that cannot be reliably verified, whole-file overwrites of existing non-empty files, deletes, sensitive files, shell commands, network actions, and shadowed tools are still reviewed; high-risk deletions, critical overwrites, suspicious shell commands, and apparent credential exfiltration are sent to the reviewer model, with up to 1 read-only evidence round.
+  - **Enhanced review** (preset ID `second-look-strict`): Keeps provenance strictly fail-closed; without host per-registration provenance, even routine reads and edits are sent to review instead of trusting module-list presence alone. Adds inspection of file diffs, scripts, outbound network actions, and persistence mechanisms, with up to 3 read-only evidence rounds plus file-batch code review before execution and before delivery.
 - **User-Configured Independent Reviewer**: You explicitly configure the reviewer route (`reviewerModelProvider`, `reviewerModel`, and optional `reasoningEffort`), and the plugin does not fall back to the active working model. Enhanced review can use a separate route or inherit the base route when left empty. API credentials remain managed by the DSH host; local plugin settings do not store secret keys. Reviewer responses resolve to four structured verdicts: `allow`, `ask_user`, `deny`, or `need_evidence`.
 - **Each approval is valid for one call**: Each approval token is bound to six fields—execution token, call ID, session ID, tool name, argument digest, and configuration version—and is consumed once at dispatch, blocking cross-call replay or post-approval argument changes.
 - **Host Locale Synchronization**: Client settings, session permission menus, review prompts, block notices, and finalize reports follow the active DSH host language (English / Simplified Chinese).
@@ -31,6 +43,8 @@ pnpm typecheck
 pnpm test
 pnpm build
 ```
+
+The default tests use pinned 0.2 dependencies and simulate 0.3 tool interfaces and new session origins. To test with native 0.3 sessions and patch matching, set `SECOND_LOOK_DSH_03_ROOT` to a trusted, unpacked DSH 0.3 runtime directory containing `package.json` and `node_modules/@deepseek-ai`. Run `pnpm exec vitest run test/dsh-03-compat.spec.ts` and check the host version in the output. The tool bus and reviewer responses remain simulated.
 
 You can also run `pnpm lint` during local development. The directory ships `cordis.patch.yml` (declaring plugin ID `dsh-second-look`) alongside brand assets (`assets/readme/hero.png` and `assets/brand/logo.png`).
 

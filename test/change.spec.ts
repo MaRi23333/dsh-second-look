@@ -10,6 +10,7 @@
 import { describe, expect, it } from 'vitest'
 import path from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { fileProvider, nativeGet, nativeRegistrationOf } from './native-tools.ts'
 import { Session, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import {
   BatchLedger,
@@ -459,6 +460,47 @@ describe('strict-tier combined review (batch + action)', () => {
     expect(third.completed).toBe(true)
   })
 
+  it('never claims local coverage for an explicit host or an unlocated terminal, even after switching back', async () => {
+    const ctx = new Context()
+    const script = (): ScriptedReview => ({ verdict: ALLOW })
+    ctx.provide('subagents', makeSubagents(script, undefined, { withStart: false }) as never)
+    const llm = makeLlm(script)
+    ctx.provide('llm', llm as never)
+    ctx.provide('permissionPresets', { current: () => 'second-look-strict' } as never)
+    let remote = true
+    ctx.provide('workingDirectory', { get: () => WORKSPACE, host: () => remote ? { id: 'away', cwd: WORKSPACE } : undefined } as never)
+    const bus = seamBus()
+    const handle = mountGate(ctx, resolveConfig({ reviewerModel: 'rv', reviewerModelProvider: 'rp', tiers: { defaultTier: 'strict' } }), {
+      fs: probeFs({ [file('local.ts')]: 'LOCAL_EVIDENCE' }), seams: bus,
+      git: fakeGit('M  local.ts\0', '+LOCAL_EVIDENCE'), settingsPersistence: new MemorySettingsPersistence(),
+    })
+    const session = Session.create(SessionId('coverage'), undefined, {
+      version: SESSION_FORMAT_VERSION, id: SessionId('coverage'), createdAt: 0, cwd: WORKSPACE, isSeeded: false,
+    })
+    const agent = { session }
+    const tool = bus.tools.registered[0] as {
+      execute: (args: unknown, exec: unknown) => Promise<{ completed: boolean; pending: string[]; gaps: string[] }>
+    }
+    const report = await tool.execute({}, { agent })
+    expect(report.completed).toBe(false)
+    expect(report.pending).toEqual([])
+    expect(report.gaps.join(' ')).toContain('away')
+    remote = false
+    for (const [name, args] of [['bash', { host: 'away', command: 'echo ok' }], ['terminal_send', { sessionId: 'tty', text: 'pwd' }]] as const) {
+      const exec = { token: Symbol(name), callId: name, name, arguments: args, agent }
+      await bus.pre(exec)
+      expect(await bus.ask({ callId: name, toolName: name }, async () => 'unavailable')).toBe('allowed-once')
+      expect(bus.guard(exec)).toBeUndefined()
+      expect(JSON.stringify(llm.calls.at(-1)?.messages)).not.toContain('LOCAL_EVIDENCE')
+    }
+    const local = await tool.execute({}, { agent })
+    expect(local.pending).toContain('local.ts')
+    expect(local.completed).toBe(false)
+    expect(local.gaps.join(' ')).toContain('away')
+    expect(local.gaps.length).toBeGreaterThanOrEqual(2)
+    handle.dispose()
+  })
+
   it('does not send a batch for ordinary writes (no per-write review)', async () => {
     const script = (): ScriptedReview => ({ verdict: ALLOW })
     const ctx = new Context()
@@ -467,6 +509,9 @@ describe('strict-tier combined review (batch + action)', () => {
     ctx.provide('llm', llm as never)
     ctx.provide('permissionPresets', { current: () => 'second-look-daily' } as never)
     const bus = seamBus()
+    fileProvider(ctx)
+    bus.tools.get = nativeGet
+    bus.tools.registrationOf = nativeRegistrationOf
     mountGate(ctx, resolveConfig({ reviewerModel: 'rv', reviewerModelProvider: 'rp' }), {
       fs: probeFs({}),
       seams: bus,

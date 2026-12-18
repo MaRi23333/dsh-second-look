@@ -4,7 +4,7 @@ Second Look is derived from [dsh-auto-review](https://github.com/PerryLink/dsh-a
 
 The evidence classifier, shell and path inspection, user context, and parts of the settings service and panel adapt MIT-licensed code from dsh-heavy-approval 0.1.1, a derivative of dsh-smart-approval. The adaptations review uncertain cases, check linked path ancestors and bind approval decisions to tool calls. Both copyright notices appear below.
 
-The session permission picker adapts PermissionSelect.tsx, presentation.ts, catalog.ts, locales.ts and PermissionSelect.module.css from DeepSeek Harness (packages/client/ui-permission-presets). Second Look adds per-session review tiers and translations. The following MIT notice applies to those files.
+The session permission picker adapts PermissionSelect.tsx, presentation.ts, catalog.ts, locales.ts and PermissionSelect.module.css from DeepSeek Harness (packages/client/ui-permission-presets). Second Look adds per-session review tiers and translations. The standalone patch matcher in src/action/patch-engine.ts also follows the Codex-style patch parsing and four-pass LF matching semantics of DeepSeek Harness (@deepseek-ai/dsh-fs-patch, packages/fs/fs-patch, MIT, adapted from OpenAI Codex rust-v0.158.0 apply-patch, Copyright 2025 OpenAI, Apache-2.0 — see LICENSE). The following MIT notice applies to the DeepSeek Harness portions.
 
 MIT License
 

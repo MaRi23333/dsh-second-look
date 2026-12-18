@@ -7,6 +7,11 @@ export function localizeGap(gap: string, language: UiLanguage): string {
   const exact: Record<string, string> = {
     'non-git project: the batch covers observed write/edit targets only — manual edits outside the gate are a named gap': '非 Git 项目：仅覆盖已观察到的写入／编辑；审核范围外的手工修改尚未检查',
     'some current changes have no still-valid batch review': '部分当前变更尚无有效的批次审核',
+    'persistent terminal current directory unavailable': '无法确认持久终端的当前目录，未核对该终端的变更',
+    'patch file identity or coverage incomplete': '补丁中有目标未能核实文件身份或超出探查范围',
+    'changes in another working directory are outside this report': '其他工作目录下的操作不在本次交付核对范围内',
+    'execution directory unavailable': '无法核实实际执行目录',
+    'execution directory outside verified workspace': '执行目录不在已核实的工作区内',
   }
   if (exact[gap]) return exact[gap]
   const suffixes: Record<string, string> = {
@@ -21,6 +26,8 @@ export function localizeGap(gap: string, language: UiLanguage): string {
   }
   for (const [en, zh] of Object.entries(suffixes)) if (gap.endsWith(`: ${en}`)) return gap.slice(0, -en.length) + zh
   return gap
+    .replace(/^explicit execution host (.+) — local files cannot verify this target$/, '显式指定的宿主 $1 无法用本地文件核实')
+    .replace(/^non-local host (.+) — local files cannot verify this target$/, '远端宿主 $1 无法用本地文件核实')
     .replace(/Git configuration safety preflight failed/g, 'Git 安全配置预检失败')
     .replace(/(\d+) sensitive-path diffs omitted; NOT reviewed/g, '已省略 $1 个敏感路径的差异，尚未审核')
     .replace(/diff file budget exceeded; (\d+) further files NOT reviewed/g, '差异文件数量超限，另有 $1 个文件尚未审核')

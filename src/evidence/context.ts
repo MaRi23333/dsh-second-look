@@ -111,6 +111,7 @@ interface ContextCall {
   readonly callId: string
   readonly arguments: unknown
   readonly targetPaths: readonly string[]
+  readonly sameTarget?: (callId: string) => boolean
   readonly parentSessionId?: string | undefined
 }
 
@@ -140,6 +141,7 @@ function relatedToolResults(events: readonly SessionEvent[], call: ContextCall):
     if (event.type === 'tool/call') {
       const id = String(event.data.callId)
       if (id === call.callId) break
+      if (call.sameTarget && !call.sameTarget(id)) continue
       const { name, arguments: raw } = event.data
       if (name !== call.name && name !== 'read') continue
       const args = parsedRecord(raw)

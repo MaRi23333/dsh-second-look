@@ -1,4 +1,4 @@
-/** Client-safe subset of the host session.modelCatalog response. Never credentials. */
+/** Client-safe subset of the host model catalog. Never credentials. */
 export interface ReviewerModel {
   id: string
   name: string
@@ -11,11 +11,15 @@ export interface ReviewerCatalog {
 export type ReviewerCatalogResult = { ok: true; value: ReviewerCatalog } | { ok: false }
 
 /** A failed catalog must never clear or replace a saved custom model route. */
-export async function loadReviewerCatalog(remote: {
-  session?: { modelCatalog(): Promise<{ ok: boolean; value?: ReviewerCatalog }> }
-}): Promise<ReviewerCatalogResult> {
+export async function loadReviewerCatalog(ctx: { get(name: string): unknown }): Promise<ReviewerCatalogResult> {
+  // Each Remote namespace is a separate Cordis service. Neither generation's
+  // catalog should be a required injection for the entire settings page.
+  type Query = () => Promise<{ ok: boolean; value?: ReviewerCatalog }>
   try {
-    const response = await remote.session?.modelCatalog()
+    const models = ctx.get('remote.models') as { catalog?: Query } | undefined
+    const response = typeof models?.catalog === 'function'
+      ? await models.catalog()
+      : await (ctx.get('remote.session') as { modelCatalog?: Query } | undefined)?.modelCatalog?.()
     return response?.ok && response.value ? { ok: true, value: response.value } : { ok: false }
   } catch { return { ok: false } }
 }

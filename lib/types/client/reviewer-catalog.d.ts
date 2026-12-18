@@ -1,4 +1,4 @@
-/** Client-safe subset of the host session.modelCatalog response. Never credentials. */
+/** Client-safe subset of the host model catalog. Never credentials. */
 export interface ReviewerModel {
     id: string;
     name: string;
@@ -29,12 +29,7 @@ export type ReviewerCatalogResult = {
     ok: false;
 };
 /** A failed catalog must never clear or replace a saved custom model route. */
-export declare function loadReviewerCatalog(remote: {
-    session?: {
-        modelCatalog(): Promise<{
-            ok: boolean;
-            value?: ReviewerCatalog;
-        }>;
-    };
+export declare function loadReviewerCatalog(ctx: {
+    get(name: string): unknown;
 }): Promise<ReviewerCatalogResult>;
 //# sourceMappingURL=reviewer-catalog.d.ts.map
