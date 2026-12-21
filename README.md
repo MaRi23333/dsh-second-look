@@ -14,6 +14,12 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2%20%7C%200.3-4d6bfe?style=flat-square" alt="DeepSeek Harness 0.2 / 0.3" />
 </p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Anthropic-Boycott-c82026.svg?style=flat&amp;labelColor=404040" alt="Anthropic | Boycott" />
+  <img src="https://img.shields.io/badge/Claude-Not%20Welcome-c82026.svg?style=flat-square&amp;labelColor=404040" alt="Claude | Not Welcome" />
+  <img src="https://img.shields.io/badge/AI%20Research-Freedom%20First-168039.svg?style=flat-square&amp;labelColor=404040" alt="AI Research | Freedom First" />
+</p>
+
 **习惯开「完全权限」，也希望 AI 覆盖文件前能多一道检查？**
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的输入栏里，把当前会话切到 **日常审查**。这个档位沿用「完全权限」的访问范围。读项目文档、在项目里新建指南等常规读取和小范围编辑，在核对参数契约、活动预设范围与官方模块后通常可以直接继续：宿主提供逐次注册来源时会严格核实来源；尚未提供该能力的宿主上，日常审查默认信任用户安装在当前预设中的插件（旧宿主为已启用的全局加载项）。具体注册者无法核实，可识别的代理覆盖及预设全局回退仍会送审。整文件覆盖、删除、宽松匹配的大面积补丁、敏感文件、命令执行和联网操作仍交给审核模型。要是 AI 准备把原有的 README 整个覆盖掉，过目会先请你选的审核模型看一眼。模型可以放行、拦截，或交给你在 DSH 里决定。

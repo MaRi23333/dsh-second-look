@@ -14,6 +14,12 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2%20%7C%200.3-4d6bfe?style=flat-square" alt="DeepSeek Harness 0.2 / 0.3" />
 </p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Anthropic-Boycott-c82026.svg?style=flat&amp;labelColor=404040" alt="Anthropic | Boycott" />
+  <img src="https://img.shields.io/badge/Claude-Not%20Welcome-c82026.svg?style=flat-square&amp;labelColor=404040" alt="Claude | Not Welcome" />
+  <img src="https://img.shields.io/badge/AI%20Research-Freedom%20First-168039.svg?style=flat-square&amp;labelColor=404040" alt="AI Research | Freedom First" />
+</p>
+
 **Usually work in Full access, but want a second opinion before your agent overwrites a file?**
 
 In [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH), choose **Routine review** from the permissions menu in the message box. Your agent has the same filesystem access as in Full access mode. Routine reads and small in-workspace edits such as reading project docs or creating a new guide usually continue without stopping after parameter-contract, active-preset-scope, and official-module checks: when the host exposes per-registration provenance it is verified strictly, and on hosts without that capability yet Routine review trusts plugins the user has installed in the active preset (active global loader entries on older hosts). The specific registrant cannot be verified; detectable agent shadows and preset-to-global fallbacks still go to review. Whole-file overwrites, deletes, large patches or patches with impact that cannot be reliably verified, sensitive files, shell commands, and network actions still go to the reviewer model. If it tries to overwrite the entire README, a reviewer model you choose checks the action first. The reviewer can allow it, block it, or ask you to decide in DSH.
