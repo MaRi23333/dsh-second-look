@@ -103,6 +103,8 @@ export interface ToolsSeam {
     register?(tool: unknown): () => void;
     get?(name: string, agent?: AgentLike): ToolDeclaration | undefined;
     executable?(name: string, agent?: AgentLike, toolSet?: unknown): ToolDeclaration | undefined;
+    /** DSH 0.4 `ToolsService.getRegistration(name, scope?)`; resolves the exact scope registration. */
+    getRegistration?(name: string, scope?: unknown): ToolDeclaration | undefined;
     registrationOf?(name: string, scope?: unknown): ToolRegistrationRecord | undefined;
 }
 /** The event/tool seams the gate wires into (the host context, or a test bus). */

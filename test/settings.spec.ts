@@ -235,6 +235,44 @@ describe('loopback settings routes (T07)', () => {
     expect(connection).not.toHaveBeenCalled()
   })
 
+  it('rejects 0.4 share-viewer peers and malformed peers with 403, and falls back to connection.admit only when peer is absent', async () => {
+    const shareViewer = {
+      principal: {
+        kind: 'share-viewer',
+        shareId: 'share-1',
+        actor: { providerId: 'p', tenantId: 't', subjectId: 's' },
+      },
+    }
+    // Direct peer path: owner 200, share-viewer 403, malformed (no principal) 403.
+    {
+      const { web, invoke } = fakeWeb()
+      const store = seedStore()
+      const connection = vi.fn(ownerConnection)
+      registerSettingsRoutes(web, store, views(store), connection)
+      expect((await invoke('GET', '/second-look/status', undefined, { peer: owner })).status).toBe(200)
+      expect((await invoke('GET', '/second-look/status', undefined, { peer: shareViewer as never })).status).toBe(403)
+      expect((await invoke('GET', '/second-look/status', undefined, { peer: {} as never })).status).toBe(403)
+      expect(connection).not.toHaveBeenCalled()
+    }
+    // connection.admit path: share-viewer 403, owner 200.
+    {
+      const { web, invoke } = fakeWeb()
+      const store = seedStore()
+      let admitted: unknown = shareViewer
+      registerSettingsRoutes(web, store, views(store), () => ({ admit: () => ({ peer: admitted as never }) }))
+      expect((await invoke('GET', '/second-look/status')).status).toBe(403)
+      admitted = owner
+      expect((await invoke('GET', '/second-look/status')).status).toBe(200)
+    }
+    // No peer and no connection/admit remains fail-closed 503.
+    {
+      const { web, invoke } = fakeWeb()
+      const store = seedStore()
+      registerSettingsRoutes(web, store, views(store), () => undefined)
+      expect((await invoke('GET', '/second-look/status')).status).toBe(503)
+    }
+  })
+
   it('requires explicit same-origin clear and never mutates settings', async () => {
     const { web, invoke } = fakeWeb()
     const store = seedStore()

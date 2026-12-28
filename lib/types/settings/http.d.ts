@@ -8,9 +8,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type SettingsStore } from './store.js';
 interface SettingsPeer {
-    readonly principal: {
+    readonly principal?: {
         readonly kind: string;
-    };
+    } | undefined;
 }
 /** Host Connection admission for routers that do not pass an admitted peer. */
 export interface SettingsConnection {

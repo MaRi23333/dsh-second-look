@@ -14,7 +14,7 @@ export function snapshotStore<T>(initial: T): SnapshotSource<T> & { set: (value:
   return {
     getSnapshot: () => value,
     subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
-    set: next => { value = next; for (const listener of [...listeners]) listener() },
+    set: next => { value = next; for (const listener of Array.from(listeners)) listener() },
   }
 }
 
@@ -24,14 +24,20 @@ export interface CatalogState {
   error: boolean
   revision: number
 }
+/** The permission preset catalog RPC namespace. */
+export interface PermissionPresetsCatalog {
+  catalog: () => Promise<
+    { ok: true; value: PermissionCatalog } | { ok: false; error: { code: string; message: string } }
+  >
+}
+
 /** Only the public Remote + Connection contracts used by the native catalog. */
 export interface CatalogHost {
   connection: { generation: SnapshotSource<{ id: number } | undefined> }
   remote: {
     $on: (name: 'permission-presets/catalog-changed', listener: () => void) => () => void
-    permissionPresets: { catalog: () => Promise<
-      { ok: true; value: PermissionCatalog } | { ok: false; error: { code: string; message: string } }
-    > }
+    /** May be a lazy getter / initially absent while the host mounts the namespace. */
+    readonly permissionPresets?: PermissionPresetsCatalog | undefined
   }
 }
 
@@ -67,7 +73,14 @@ export class SessionCatalog {
     if (id === undefined) return
     const epoch = ++this.epoch
     this.publish(null, false)
-    void Promise.resolve().then(() => this.host.remote.permissionPresets.catalog()).then(result => {
+    const presets = this.host.remote.permissionPresets
+    if (typeof presets?.catalog !== 'function') {
+      // The associated remote namespace is not ready yet; a later refresh
+      // (triggered when the service arrives) retries the read.
+      this.publish(null, true)
+      return
+    }
+    void Promise.resolve().then(() => presets.catalog()).then(result => {
       if (!this.accepts(epoch, id)) return
       this.publish(result.ok ? result.value : null, !result.ok)
     }).catch(() => { if (this.accepts(epoch, id)) this.publish(null, true) })

@@ -25,9 +25,30 @@ it('withdraws on disconnect, ignores late generations, and refreshes catalog cha
 })
 it('allows retry after rejected reads and fences older refreshes in the same generation', async () => {
   const generation = snapshotStore<{ id: number } | undefined>({ id: 1 })
-  const read = vi.fn<CatalogHost['remote']['permissionPresets']['catalog']>().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ ok: true, value: catalog('ready') })
+  const read = vi.fn<NonNullable<CatalogHost['remote']['permissionPresets']>['catalog']>().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ ok: true, value: catalog('ready') })
   const directory = new SessionCatalog({ connection: { generation }, remote: { $on: () => () => undefined, permissionPresets: { catalog: read } } })
   await flush(); expect(directory.store.getSnapshot().error).toBe(true)
   directory.refresh(); await flush(); expect(directory.store.getSnapshot().value?.options[0]?.value).toBe('ready')
+  directory.dispose()
+})
+
+it('refreshes when the permissionPresets namespace becomes available late', async () => {
+  const generation = snapshotStore<{ id: number } | undefined>({ id: 1 })
+  const read = vi.fn(async () => ({ ok: true as const, value: catalog('late-ready') }))
+  let presets: NonNullable<CatalogHost['remote']['permissionPresets']> | undefined
+  const remote: CatalogHost['remote'] = {
+    $on: () => () => undefined,
+    get permissionPresets() { return presets },
+  }
+  const directory = new SessionCatalog({ connection: { generation }, remote })
+  await flush()
+  expect(directory.store.getSnapshot().value).toBeNull()
+  expect(directory.store.getSnapshot().error).toBe(true)
+  expect(read).not.toHaveBeenCalled()
+  presets = { catalog: read }
+  directory.refresh()
+  await flush()
+  expect(directory.store.getSnapshot().value?.options[0]?.value).toBe('late-ready')
+  expect(directory.store.getSnapshot().error).toBe(false)
   directory.dispose()
 })

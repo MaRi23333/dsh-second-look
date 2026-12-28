@@ -41,8 +41,11 @@ export interface ToolRegistrationRecord {
 
 interface PresetModuleInfo {
   readonly moduleName: string
+  /** Legacy (0.2/0.3) composition inventory exposes the module fiber; 0.4 omits both fiber and disabled. */
   readonly fiber?: object | undefined
   readonly disabled?: boolean | undefined
+  readonly baseUrl?: string | undefined
+  readonly useHostBase?: boolean | undefined
 }
 
 interface Presets {
@@ -130,12 +133,19 @@ export async function nativeExemption(
   if (!definition || !contract || !tools.get || exec.schema && !exec.definition) return false
   try {
     if (!matchesContract(exec, definition, contract) || tools.get(exec.name, exec.agent) !== definition) return false
+    const getRegistration = tools.getRegistration
+    const hasGetRegistration = typeof getRegistration === 'function'
+    // 0.4 exposes getRegistration(name, scope?) alongside get(name, scope?).
+    // Verify the agent-scope resolution directly too, so a root replacement or
+    // proxy override cannot make get() report a different registration.
+    if (hasGetRegistration && getRegistration.call(tools, exec.name, exec.agent) !== definition) return false
     const registrationOf = tools.registrationOf
     const hasRegistrationProvenance = typeof registrationOf === 'function'
     // Hosts without per-registration provenance cannot prove which module
     // registered the tool; the strict tier fails closed to normal review.
     if (!hasRegistrationProvenance && tier !== 'daily') return false
     const global = tools.get(exec.name)
+    const globalReg = hasGetRegistration ? getRegistration.call(tools, exec.name) : undefined
     if (hasRegistrationProvenance && global && global !== definition) return false
     const moduleName = '@deepseek-ai/dsh-tool-' + contract.provider
     const presets = ctx.get('agentPresets') as Presets | undefined
@@ -145,7 +155,17 @@ export async function nativeExemption(
         // Daily tier without per-registration provenance: only a tool that
         // resolves from the active preset scope (never a global fallback)
         // backed by an enabled, active native module is exempt.
-        if (global !== undefined) return false
+        // Legacy hosts without getRegistration keep the strict 0.1.7 baseline:
+        // any same-named global registration forces normal review. On 0.4+
+        // hosts exposing getRegistration(name, scope?), a preset may shadow a
+        // same-named global registration only when both get() and
+        // getRegistration() prove the dispatched definition comes from the
+        // preset scope rather than falling back to the global layer.
+        if (!hasGetRegistration) {
+          if (global !== undefined) return false
+        } else {
+          if (global === definition || globalReg === definition) return false
+        }
         const id = presets.composedPreset(agentCtx)
         if (!id) return false
         const modulePresent = presets.inspectCompositions(agentCtx).some(row =>
@@ -155,30 +175,43 @@ export async function nativeExemption(
         if (!modulePresent) return false
         const lease = await presets.acquireScope(id)
         try {
-          return tools.get(exec.name, lease.key) === definition
+          if (tools.get(exec.name, lease.key) !== definition) return false
+          if (hasGetRegistration && getRegistration.call(tools, exec.name, lease.key) !== definition) return false
+          return true
         } finally { await lease[Symbol.asyncDispose]() }
       }
       const id = presets.composedPreset(agentCtx)
       if (!id) return false
       const activeFibers: object[] = []
+      let fiberlessActiveModule = false
       for (const row of presets.inspectCompositions(agentCtx)) {
         if (row.id !== id) continue
         for (const module of row.modules) {
-          if (module.moduleName !== moduleName || module.disabled === true || module.fiber === undefined) continue
+          if (module.moduleName !== moduleName || module.disabled === true) continue
+          if (module.fiber === undefined) {
+            // DSH 0.4 inspectCompositions only lists active modules, so an
+            // entry without fiber/disabled is an active-module proof; the
+            // registration record's own fiber is still checked strictly below.
+            fiberlessActiveModule = true
+            continue
+          }
           if (isActiveFiber(module.fiber)) activeFibers.push(module.fiber)
         }
       }
-      if (activeFibers.length === 0) return false
+      if (activeFibers.length === 0 && !fiberlessActiveModule) return false
       const lease = await presets.acquireScope(id)
       try {
         if (tools.get(exec.name, lease.key) !== definition) return false
+        if (hasGetRegistration && getRegistration.call(tools, exec.name, lease.key) !== definition) return false
         const record = registrationOf(exec.name, lease.key)
         if (record === undefined
           || record.definition !== definition
           || record.moduleName !== moduleName
           || record.scopeKey !== lease.key) return false
         const registeredFiber = record.fiber
-        return registeredFiber !== undefined && activeFibers.some(fiber => fiber === registeredFiber)
+        if (registeredFiber === undefined) return false
+        return activeFibers.some(fiber => fiber === registeredFiber)
+          || (fiberlessActiveModule && isActiveFiber(registeredFiber))
       } finally { await lease[Symbol.asyncDispose]() }
     }
     // Older hosts install the tools globally. A name alone, or a scoped

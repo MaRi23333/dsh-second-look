@@ -20,7 +20,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import { GateSettings, type GateSettingsInjected } from './SettingsCard.tsx'
 import { SessionPicker, type SessionPickerInjected } from './SessionPicker.tsx'
 import { syncHostLanguage } from './locale-sync.ts'
-import { SessionCatalog, type CatalogHost } from './session-catalog.ts'
+import { SessionCatalog, type CatalogHost, type PermissionPresetsCatalog } from './session-catalog.ts'
 import { accessEn, accessZh, type PermissionAccessKey } from './session-locales.ts'
 import { en, zh, type SettingsKey } from './settings-locales.ts'
 import { fetchConfig, fetchStatus, saveConfig, fetchAudit, clearAudit } from './settings-api.ts'
@@ -38,7 +38,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 }
 
 /** Browser services used by settings and the current-session permission picker. */
-export const inject = ['slots', 'locale', 'connection', 'sessions', 'remote', 'remote.permissionPresets', 'conversation']
+export const inject = ['slots', 'locale', 'connection', 'sessions', 'remote', 'conversation']
 
 /** Register the locale dictionaries through the structural locale surface. */
 function registerLocale(
@@ -75,6 +75,22 @@ export function apply(ctx: ClientContext): void {
       scope?: (id: string) => ClientContext | undefined
     }
   }
+  const lookupService = (name: string): unknown => {
+    try { return ctx.get(name) } catch { return undefined }
+  }
+  const isPermissionCatalog = (value: unknown): value is PermissionPresetsCatalog =>
+    typeof value === 'object' && value !== null && typeof (value as { catalog?: unknown }).catalog === 'function'
+  const remoteBase = (host.remote ?? lookupService('remote')) as CatalogHost['remote'] | undefined
+  const resolvePermissionPresets = (): PermissionPresetsCatalog | undefined => {
+    for (const candidate of [
+      lookupService('remote:permissionPresets'),
+      lookupService('remote.permissionPresets'),
+      (remoteBase as { permissionPresets?: unknown } | undefined)?.permissionPresets,
+    ]) {
+      if (isPermissionCatalog(candidate)) return candidate
+    }
+    return undefined
+  }
   if (typeof ctx.locale.getLocale === 'function') effectCtx.effect(() => syncHostLanguage(
     () => ctx.locale.getLocale().active,
     changed => ctx.on('locale/change', changed),
@@ -83,8 +99,24 @@ export function apply(ctx: ClientContext): void {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ language }), signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
     })).ok,
   ), 'second-look: host language')
-  const catalog = new SessionCatalog({ connection: ctx.get('connection') as unknown as CatalogHost['connection'], remote: host.remote })
+  const catalogRemote = {
+    $on: (name: 'permission-presets/catalog-changed', listener: () => void) => {
+      const stop = remoteBase?.$on(name, listener)
+      return typeof stop === 'function' ? stop : () => undefined
+    },
+    get permissionPresets() { return resolvePermissionPresets() },
+  } satisfies CatalogHost['remote']
+  const catalog = new SessionCatalog({ connection: ctx.get('connection') as unknown as CatalogHost['connection'], remote: catalogRemote })
   effectCtx.effect(() => () => catalog.dispose(), 'second-look: session catalog')
+  const eventCtx = ctx as unknown as { on?: (name: string, listener: (...args: unknown[]) => void) => () => void }
+  if (typeof eventCtx.on === 'function') {
+    try {
+      const stopService = eventCtx.on('internal/service', (name) => {
+        if (name === 'remote:permissionPresets' || name === 'remote.permissionPresets') catalog.refresh()
+      })
+      effectCtx.effect(() => stopService, 'second-look: permission presets late binding')
+    } catch { /* older client contexts may not expose internal service events */ }
+  }
   ctx.slots.inject('conversation.input.permission', () => ctx.slots.register({
     name: 'conversation.input.permission',
     priority: -10,

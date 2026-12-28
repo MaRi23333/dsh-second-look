@@ -16,6 +16,19 @@ export interface CatalogState {
     error: boolean;
     revision: number;
 }
+/** The permission preset catalog RPC namespace. */
+export interface PermissionPresetsCatalog {
+    catalog: () => Promise<{
+        ok: true;
+        value: PermissionCatalog;
+    } | {
+        ok: false;
+        error: {
+            code: string;
+            message: string;
+        };
+    }>;
+}
 /** Only the public Remote + Connection contracts used by the native catalog. */
 export interface CatalogHost {
     connection: {
@@ -25,18 +38,8 @@ export interface CatalogHost {
     };
     remote: {
         $on: (name: 'permission-presets/catalog-changed', listener: () => void) => () => void;
-        permissionPresets: {
-            catalog: () => Promise<{
-                ok: true;
-                value: PermissionCatalog;
-            } | {
-                ok: false;
-                error: {
-                    code: string;
-                    message: string;
-                };
-            }>;
-        };
+        /** May be a lazy getter / initially absent while the host mounts the namespace. */
+        readonly permissionPresets?: PermissionPresetsCatalog | undefined;
     };
 }
 export declare class SessionCatalog {

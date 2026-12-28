@@ -9,7 +9,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { SettingsError, type SettingsStore } from './store.ts'
 
 interface SettingsPeer {
-  readonly principal: { readonly kind: string }
+  readonly principal?: { readonly kind: string } | undefined
 }
 
 /** Host Connection admission for routers that do not pass an admitted peer. */
@@ -185,7 +185,9 @@ function settingsRejection(
       if ('rejection' in admission) return admission.rejection
       peer = admission.peer
     }
-    return peer.principal.kind === 'owner' ? undefined : 403
+    // 0.4 WebServer hands a live Peer (owner, share-viewer, …) or none;
+    // malformed peers lacking a principal fail closed as 403 as well.
+    return peer.principal?.kind === 'owner' ? undefined : 403
   } catch {
     return 503
   }

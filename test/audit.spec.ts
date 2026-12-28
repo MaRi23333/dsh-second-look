@@ -50,6 +50,15 @@ describe('isUnmarkedHostVersion', () => {
     }
   })
 
+  // DSH 0.4.0-rc.1 still drops `ignorable` in dsh-session-store and
+  // dsh-session-persistence still refuses unknown unmarked event types.
+  it('flags 0.4.x lines including 0.4.0-rc.1 and stable 0.4.0', () => {
+    for (const version of ['0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0', '0.4.1', '0.4.2-rc.1']) {
+      expect(isUnmarkedHostVersion(version), `${version} must classify as unmarked`).toBe(true)
+    }
+    expect(isUnmarkedHostVersion('0.5.0')).toBe(false)
+  })
+
   it('treats later and non-rc versions as possibly-marker-aware (verified by the probe)', () => {
     for (const version of ['0.1.0-rc.9', '0.1.1-rc.3', '0.2.0', '0.2.1', '0.1.0', '1.0.0', '0.1.0-rc.8-nightly']) {
       expect(isUnmarkedHostVersion(version)).toBe(false)

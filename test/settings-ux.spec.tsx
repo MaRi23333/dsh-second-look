@@ -67,6 +67,23 @@ it('uses the 0.3 catalog when available and preserves errors from that route', a
   expect(await loadReviewerCatalog(catalogHost({ 'remote.models': { catalog: async () => ({ ok: false }) }, 'remote.session': { modelCatalog: legacy } }))).toEqual({ ok: false })
   expect(legacy).not.toHaveBeenCalled()
 })
+it('prefers 0.4 colon service keys with dotted legacy fallbacks', async () => {
+  const colonCatalog = { groups: [{ id: 'colon', name: 'Colon', models: [{ id: 'm1', name: 'M1' }] }], failures: [] }
+  const dotCatalog = { groups: [{ id: 'dot', name: 'Dot', models: [{ id: 'm2', name: 'M2' }] }], failures: [] }
+  const colonModels = vi.fn(async () => ({ ok: true, value: colonCatalog }))
+  const dotModels = vi.fn(async () => ({ ok: true, value: dotCatalog }))
+  // colon key wins when both exist
+  expect(await loadReviewerCatalog(catalogHost({ 'remote:models': { catalog: colonModels }, 'remote.models': { catalog: dotModels } }))).toEqual({ ok: true, value: colonCatalog })
+  expect(dotModels).not.toHaveBeenCalled()
+  // dotted fallback still works when the colon key is absent
+  expect(await loadReviewerCatalog(catalogHost({ 'remote.models': { catalog: dotModels } }))).toEqual({ ok: true, value: dotCatalog })
+  // remote:session (colon) takes priority over remote.session (dot) for legacy modelCatalog
+  const colonSession = vi.fn(async () => ({ ok: true, value: colonCatalog }))
+  const dotSession = vi.fn(async () => ({ ok: true, value: dotCatalog }))
+  expect(await loadReviewerCatalog(catalogHost({ 'remote:session': { modelCatalog: colonSession }, 'remote.session': { modelCatalog: dotSession } }))).toEqual({ ok: true, value: colonCatalog })
+  expect(dotSession).not.toHaveBeenCalled()
+  expect(await loadReviewerCatalog(catalogHost({ 'remote.session': { modelCatalog: dotSession } }))).toEqual({ ok: true, value: dotCatalog })
+})
 it('handles a rejected model RPC without choosing a working model or clearing configuration', async () => {
   expect(await loadReviewerCatalog(catalogHost({ 'remote.session': { modelCatalog: async () => { throw new Error('offline') } } }))).toEqual({ ok: false })
   expect(await loadReviewerCatalog(catalogHost({ 'remote.session': { modelCatalog: async () => ({ ok: true, value: catalog }) } }))).toEqual({ ok: true, value: catalog })

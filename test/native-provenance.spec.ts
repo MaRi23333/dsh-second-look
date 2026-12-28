@@ -15,10 +15,13 @@ interface TestTools extends ToolsSeam {
   registrationOf?: RegistrationLookup
 }
 
-function makeTools(get: Lookup, registrationOf?: RegistrationLookup): TestTools {
-  return registrationOf === undefined
-    ? { guard: () => () => undefined, get }
-    : { guard: () => () => undefined, get, registrationOf }
+function makeTools(get: Lookup, registrationOf?: RegistrationLookup, getRegistration?: Lookup): TestTools {
+  return {
+    guard: () => () => undefined,
+    get,
+    ...registrationOf === undefined ? {} : { registrationOf },
+    ...getRegistration === undefined ? {} : { getRegistration },
+  }
 }
 
 function activeFiber(state: unknown = 2, assertActive: () => void = () => undefined): object {
@@ -39,6 +42,8 @@ interface ModuleRow {
   readonly moduleName: string
   readonly fiber?: object | undefined
   readonly disabled?: boolean | undefined
+  readonly baseUrl?: string | undefined
+  readonly useHostBase?: boolean | undefined
 }
 
 interface Composition {
@@ -422,6 +427,201 @@ describe('nativeExemption tool provenance', () => {
       fileProvider(ctx)
       const tools = makeTools(nativeGet, nativeRegistrationOf)
       expect(await nativeExemption(ctx, tools, readExec(), nativeRead, tier), tier).toBe(true)
+    }
+  })
+
+  it('supports DSH 0.4 inspectCompositions (no fiber/disabled) and getRegistration in daily tier', async () => {
+    const module04: ModuleRow = { moduleName: fsModule, useHostBase: true }
+    const shadow = { ...nativeRead, description: 'Preset-scoped reader', execute: () => undefined }
+    const global = { ...nativeRead, description: 'Global reader', execute: () => undefined }
+
+    // Preset-scoped registration only: daily allows, strict still fails closed
+    // without per-registration provenance.
+    {
+      const ctx = new Context()
+      const agent = { ctx: {} }
+      const { key, release, acquireScope } = usePresets(ctx, { compositions: [{ id: 'native', modules: [module04] }] })
+      const visible = (scope?: unknown) => scope === key || scope === agent
+      const tools = makeTools(
+        (name, scope) => name === 'read' && visible(scope) ? nativeRead : undefined,
+        undefined,
+        (name, scope) => name === 'read' && visible(scope) ? nativeRead : undefined,
+      )
+      expect(await nativeExemption(ctx, tools, readExec({ agent: agent as never }), nativeRead, 'daily')).toBe(true)
+      expect(acquireScope).toHaveBeenCalledWith('native')
+      expect(release).toHaveBeenCalledTimes(1)
+      expect(await nativeExemption(ctx, tools, readExec({ agent: agent as never }), nativeRead, 'strict')).toBe(false)
+      expect(acquireScope).toHaveBeenCalledTimes(1)
+    }
+
+    // Preset scoped tool shadows a same-named global registration: daily allows.
+    {
+      const ctx = new Context()
+      const agent = { ctx: {} }
+      const { key, release, acquireScope } = usePresets(ctx, { compositions: [{ id: 'native', modules: [module04] }] })
+      const visible = (scope?: unknown) => scope === key || scope === agent
+      const tools = makeTools(
+        (name, scope) => name === 'read' ? (scope === undefined ? global : visible(scope) ? shadow : undefined) : undefined,
+        undefined,
+        (name, scope) => name === 'read' ? (scope === undefined ? global : visible(scope) ? shadow : undefined) : undefined,
+      )
+      expect(await nativeExemption(ctx, tools, readExec({ definition: shadow, agent: agent as never }), shadow, 'daily')).toBe(true)
+      expect(acquireScope).toHaveBeenCalledWith('native')
+      expect(release).toHaveBeenCalledTimes(1)
+    }
+
+    // Preset fallback to the global registration is still rejected in daily.
+    {
+      const ctx = new Context()
+      const { release, acquireScope } = usePresets(ctx, { compositions: [{ id: 'native', modules: [module04] }] })
+      const tools = makeTools(
+        name => name === 'read' ? nativeRead : undefined,
+        undefined,
+        name => name === 'read' ? nativeRead : undefined,
+      )
+      expect(await nativeExemption(ctx, tools, readExec({ agent: { ctx: {} } as never }), nativeRead, 'daily')).toBe(false)
+      expect(acquireScope).not.toHaveBeenCalled()
+      expect(release).not.toHaveBeenCalled()
+    }
+
+    // getRegistration disagreement with get at the agent scope rejects a proxy stand-in.
+    {
+      for (const tier of TIERS) {
+        const ctx = new Context()
+        const { acquireScope } = usePresets(ctx, { compositions: [{ id: 'native', modules: [module04] }] })
+        const standIn = { ...nativeRead, description: 'Proxy stand-in', execute: () => undefined }
+        const tools = makeTools(
+          () => nativeRead,
+          undefined,
+          (name, scope) => name === 'read' && scope !== undefined ? standIn : nativeRead,
+        )
+        expect(await nativeExemption(ctx, tools, readExec({ agent: { ctx: {} } as never }), nativeRead, tier), tier).toBe(false)
+        expect(acquireScope).not.toHaveBeenCalled()
+      }
+    }
+  })
+
+  it('accepts a future 0.4 host with registrationOf in strict tier and rejects inactive/absent provenance fibers', async () => {
+    const module04: ModuleRow = { moduleName: fsModule, useHostBase: true }
+    const check = async (opts: {
+      compositions?: readonly Composition[]
+      record?: RegistrationLookup
+      mismatchScoped?: boolean
+      tier?: typeof TIERS[number]
+    } = {}): Promise<boolean> => {
+      const ctx = new Context()
+      const agent = { ctx: {} }
+      const { key } = usePresets(ctx, {
+        compositions: opts.compositions ?? [{ id: 'native', modules: [module04] }],
+      })
+      const visible = (scope?: unknown) => scope === key || scope === agent
+      const registration = opts.record ?? ((name, scope) => visible(scope) && name === 'read'
+        ? { definition: nativeRead, moduleName: fsModule, fiber: nativeFsFiber, scopeKey: key }
+        : undefined)
+      const scopedRegistration = (name: string, scope?: unknown) => {
+        if (!(visible(scope) && name === 'read')) return undefined
+        return opts.mismatchScoped === true && scope === key ? { ...nativeRead } : nativeRead
+      }
+      const tools = makeTools(
+        (name, scope) => visible(scope) && name === 'read' ? nativeRead : undefined,
+        registration,
+        scopedRegistration,
+      )
+      return await nativeExemption(ctx, tools, readExec({ agent: agent as never }), nativeRead, opts.tier ?? 'strict')
+    }
+    for (const tier of TIERS) {
+      expect(await check({ tier }), tier).toBe(true)
+      expect(await check({ tier, record: () => ({ definition: nativeRead, moduleName: fsModule, fiber: activeFiber() }) }), tier).toBe(false)
+      expect(await check({ tier, record: () => ({ definition: nativeRead, moduleName: fsModule, fiber: undefined }) }), tier).toBe(false)
+      expect(await check({ tier, record: () => ({ definition: nativeRead, moduleName: fsModule, fiber: activeFiber(3) }) }), tier).toBe(false)
+      expect(await check({ tier, record: () => ({ definition: nativeRead, moduleName: 'other-plugin', fiber: nativeFsFiber }) }), tier).toBe(false)
+      expect(await check({ tier, mismatchScoped: true }), tier).toBe(false)
+      expect(await check({ tier, compositions: [{ id: 'native', modules: [{ ...module04, disabled: true }] }] }), tier).toBe(false)
+    }
+  })
+
+  it('keeps legacy hosts without getRegistration on the strict 0.1.7 daily boundary', async () => {
+    const globalShadow = { ...nativeRead, description: 'Global shadow reader', execute: () => undefined }
+    const presetReader = { ...nativeRead, description: 'Preset scope reader', execute: () => undefined }
+    for (const globalDefinition of [globalShadow, presetReader]) {
+      const ctx = new Context()
+      const agent = { ctx: {} }
+      const { release, acquireScope } = usePresets(ctx, {
+        compositions: [{ id: 'native', modules: [{ moduleName: fsModule, useHostBase: true }] }],
+      })
+      // No getRegistration and no registrationOf: legacy host behavior.
+      const tools = makeTools((name, scope) => name === 'read'
+        ? (scope === undefined ? globalDefinition : presetReader)
+        : undefined)
+      expect(await nativeExemption(ctx, tools, readExec({ definition: presetReader, agent: agent as never }), presetReader, 'daily')).toBe(false)
+      expect(acquireScope).not.toHaveBeenCalled()
+      expect(release).not.toHaveBeenCalled()
+    }
+  })
+
+  it('allows a 0.4 preset to shadow a global registration only with both get and getRegistration proofs', async () => {
+    const module04: ModuleRow = { moduleName: fsModule, useHostBase: true }
+    const globalShadow = { ...nativeRead, description: 'Global shadow reader', execute: () => undefined }
+    const presetReader = { ...nativeRead, description: 'Preset scope reader', execute: () => undefined }
+    {
+      const ctx = new Context()
+      const agent = { ctx: {} }
+      const { release, acquireScope } = usePresets(ctx, { compositions: [{ id: 'native', modules: [module04] }] })
+      const tools = makeTools(
+        (name, scope) => name === 'read' ? (scope === undefined ? globalShadow : presetReader) : undefined,
+        undefined,
+        (name, scope) => name === 'read' ? (scope === undefined ? globalShadow : presetReader) : undefined,
+      )
+      expect(await nativeExemption(ctx, tools, readExec({ definition: presetReader, agent: agent as never }), presetReader, 'daily')).toBe(true)
+      expect(acquireScope).toHaveBeenCalledWith('native')
+      expect(release).toHaveBeenCalledTimes(1)
+    }
+    {
+      // Global get() fallback resolves to the dispatched definition.
+      const ctx = new Context()
+      const agent = { ctx: {} }
+      const { release, acquireScope } = usePresets(ctx, { compositions: [{ id: 'native', modules: [module04] }] })
+      const tools = makeTools(
+        name => name === 'read' ? presetReader : undefined,
+        undefined,
+        name => name === 'read' ? presetReader : undefined,
+      )
+      expect(await nativeExemption(ctx, tools, readExec({ definition: presetReader, agent: agent as never }), presetReader, 'daily')).toBe(false)
+      expect(acquireScope).not.toHaveBeenCalled()
+      expect(release).not.toHaveBeenCalled()
+    }
+    {
+      // Global getRegistration() fallback alone proves the global layer.
+      const ctx = new Context()
+      const agent = { ctx: {} }
+      const { release, acquireScope } = usePresets(ctx, { compositions: [{ id: 'native', modules: [module04] }] })
+      const tools = makeTools(
+        (name, scope) => name === 'read' ? (scope === undefined ? globalShadow : presetReader) : undefined,
+        undefined,
+        name => name === 'read' ? presetReader : undefined,
+      )
+      expect(await nativeExemption(ctx, tools, readExec({ definition: presetReader, agent: agent as never }), presetReader, 'daily')).toBe(false)
+      expect(acquireScope).not.toHaveBeenCalled()
+      expect(release).not.toHaveBeenCalled()
+    }
+  })
+
+  it('fails closed in strict tier without registrationOf regardless of getRegistration', async () => {
+    for (const withGetRegistration of [false, true]) {
+      const ctx = new Context()
+      const agent = { ctx: {} }
+      const { release, acquireScope } = usePresets(ctx, {
+        compositions: [{ id: 'native', modules: [{ moduleName: fsModule, useHostBase: true }] }],
+      })
+      const tools = makeTools(
+        name => name === 'read' ? nativeRead : undefined,
+        undefined,
+        withGetRegistration ? (name => name === 'read' ? nativeRead : undefined) : undefined,
+      )
+      expect(await nativeExemption(ctx, tools, readExec({ agent: agent as never }), nativeRead, 'strict')).toBe(false)
+      expect(await nativeExemption(ctx, tools, readExec({ agent: agent as never }), nativeRead)).toBe(false)
+      expect(acquireScope).not.toHaveBeenCalled()
+      expect(release).not.toHaveBeenCalled()
     }
   })
 })

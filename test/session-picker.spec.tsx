@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { SessionPicker, type SessionPickerProps } from '../src/client/SessionPicker.tsx'
 import { accessEn, accessZh } from '../src/client/session-locales.ts'
 import { snapshotStore, type CatalogState } from '../src/client/session-catalog.ts'
-import { apply } from '../src/client/index.ts'
+import { apply, inject as clientInject } from '../src/client/index.ts'
 import type { Context } from '@deepseek-ai/cordis'
 
 // Exercise our picker with the public native primitive contract; native modal
@@ -150,3 +150,54 @@ it('registers the official shadow slot, commands only its bound session, and rel
   expect(stopEvent).toHaveBeenCalledOnce(); expect(unregister).toHaveBeenCalled()
 })
 type SessionPickerInjectedForTest = Pick<SessionPickerProps, 'select' | 'notify'>
+
+it('declares colon-era client inject without hard-binding the legacy dotted permissionPresets key', () => {
+  expect(clientInject).toEqual(['slots', 'locale', 'connection', 'sessions', 'remote', 'conversation'])
+  expect(clientInject).not.toContain('remote.permissionPresets')
+})
+
+it('resolves remote:permissionPresets first and refreshes when the namespace arrives late', async () => {
+  const disposals: (() => void)[] = []
+  const generation = snapshotStore<{ id: number } | undefined>({ id: 1 })
+  const colonCatalog = { options: [{ value: 'colon', name: 'colon' }], defaultOptions: [], defaultPreset: 'colon' }
+  let colonService: { catalog: () => Promise<{ ok: true; value: typeof colonCatalog }> } | undefined
+  let injected!: (id: string) => { catalogStore: { getSnapshot: () => { value: { options: { value: string }[] } | null; connected: boolean; error: boolean } } }
+  let serviceListener: ((name: string) => void) | undefined
+  const context = {
+    locale: { register: () => () => undefined, bind: () => translator(accessEn) },
+    effect: (fn: () => void | (() => void)) => { const stop = fn(); if (stop) disposals.push(stop) },
+    get: (name: string) => {
+      if (name === 'connection') return { generation }
+      if (name === 'remote:permissionPresets') return colonService
+      if (name === 'remote.permissionPresets') return undefined
+      if (name === 'remote') return { $on: () => () => undefined }
+      return undefined
+    },
+    on: (name: string, listener: (key: string) => void) => {
+      if (name === 'internal/service') serviceListener = listener
+      return () => undefined
+    },
+    remote: { $on: () => () => undefined, permissionPresets: undefined },
+    sessions: {
+      binding: () => undefined,
+      scope: () => undefined,
+    },
+    slots: {
+      inject: (_name: string, fn: () => () => void) => { disposals.push(fn()) },
+      register: (options: { name: string; inject: (id: string) => unknown }) => {
+        if (options.name === 'conversation.input.permission') injected = options.inject as typeof injected
+        return () => undefined
+      },
+    },
+  }
+  apply(context as unknown as Context)
+  for (let n = 0; n < 6; n += 1) await Promise.resolve()
+  expect(injected('session-a').catalogStore.getSnapshot().value).toBeNull()
+  expect(injected('session-a').catalogStore.getSnapshot().error).toBe(true)
+  colonService = { catalog: async () => ({ ok: true, value: colonCatalog }) }
+  serviceListener?.('remote:permissionPresets')
+  for (let n = 0; n < 6; n += 1) await Promise.resolve()
+  expect(injected('session-a').catalogStore.getSnapshot().value?.options[0]?.value).toBe('colon')
+  expect(injected('session-a').catalogStore.getSnapshot().error).toBe(false)
+  for (const stop of disposals.reverse()) stop()
+})

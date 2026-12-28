@@ -49,21 +49,32 @@ interface ReviewerActivationService {
   startActivation?: (spec: {
     provider: string
     label: string
-    request: {
-      prompt: ContentBlock[]
-      parent: unknown
-      outputSchema: ObjectJsonSchema
-      maxDepth: number
-      agentOptions?: Record<string, unknown>
-      agentPreset: string
-    }
+    prompt: ContentBlock[]
+    parent: unknown
+    /** Legacy 0.2.x hosts accept this; 0.4 dropped outputSchema from the contract. */
+    outputSchema?: ObjectJsonSchema
+    maxDepth: number
+    agentOptions?: Record<string, unknown>
+    agentPreset: string
     signal: AbortSignal
     delivery: 'caller'
   }) => Promise<{
     childId: SessionId
-    result: Promise<{ stopReason: string; structured?: unknown }>
+    result: Promise<{
+      stopReason: string
+      structured?: unknown
+      /** 0.4 SubagentResult.output: the child's final assistant content blocks. */
+      output?: readonly ContentBlock[]
+    }>
     dispose(): Promise<void>
   }>
+}
+
+/** Provider capability/provenance fields this reviewer inspects across host lines. */
+interface ReviewerProviderCapabilities {
+  outputSchema?: boolean
+  toolFilter?: boolean
+  agentPreset?: boolean
 }
 
 
@@ -624,9 +635,14 @@ export function buildReviewPrompt(
  * @param maxEvidenceItems - the tier's per-round evidence-item budget.
  * @returns the verdict, or undefined when the value cannot be a verdict.
  */
+const VERDICT_KEYS = new Set(['decision', 'reason', 'riskLevel', 'question', 'evidenceRequests'])
+
 export function parseVerdict(value: unknown, reasonMaxChars: number, maxEvidenceItems = DEFAULT_DAILY_BUDGET.maxEvidenceItems): ReviewerVerdict | undefined {
-  if (typeof value !== 'object' || value === null) return undefined
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
   const record = value as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!VERDICT_KEYS.has(key)) return undefined
+  }
   const decision = record.decision
   if (decision !== 'allow' && decision !== 'ask_user' && decision !== 'deny' && decision !== 'need_evidence') return undefined
   const reason = record.reason
@@ -798,16 +814,37 @@ async function runReviewStructured(
   if (providerInfo === undefined) {
     return { fallback: 'unavailable', error: text(config.language, `子代理服务商 ${provider} 未注册`, `subagent provider ${provider} is not registered`) }
   }
-  const capabilities = providerInfo.capabilities
+  const capabilities = providerInfo.capabilities as ReviewerProviderCapabilities | undefined
+  const activationService = subagents as unknown as ReviewerActivationService
+  const viaActivation = typeof activationService.startActivation === 'function'
   // Absent capabilities (mock providers) skip the precheck; the service
   // rejects unsupported requests at start time either way.
   if (capabilities?.outputSchema === false) {
     return { fallback: 'unavailable', error: text(config.language, `子代理服务商 ${provider} 不支持审核所需的 outputSchema`, `subagent provider ${provider} does not support outputSchema, which the structured verdict requires`) }
   }
-  if ((capabilities as { toolFilter?: boolean } | undefined)?.toolFilter === false) {
+  if (capabilities?.toolFilter === false) {
     return { fallback: 'unavailable', error: text(config.language, `子代理服务商 ${provider} 不支持只读审核所需的 toolFilter`, `subagent provider ${provider} does not support toolFilter, which the read-only reviewer face requires`) }
   }
-  const promptText = buildReviewPrompt(request, config, override, 'structured_output', options.prompt)
+  // DSH 0.4 fork inherits the parent conversation (and preset), so it can
+  // never provide the independent, tool-scoped reviewer face. Refuse before
+  // any child is started; spawn declares both agentPreset support and no
+  // inherited parent context.
+  if (viaActivation && (capabilities?.agentPreset === false || (providerInfo as { inheritsParentContext?: unknown }).inheritsParentContext === true)) {
+    return {
+      fallback: 'unavailable',
+      error: text(
+        config.language,
+        `子代理服务商 ${provider} 会继承父会话上下文或不支持独立 agentPreset，无法作为隔离的只读审核通道`,
+        `subagent provider ${provider} inherits parent context or does not support an independent agentPreset, so it cannot run the isolated read-only reviewer`,
+      ),
+    }
+  }
+  // 0.4 dropped outputSchema from the subagent contract: only a provider that
+  // explicitly advertises outputSchema=true gets the structured_output channel,
+  // otherwise the prompt asks for plain JSON text on the model reply.
+  const supportsOutputSchema = capabilities?.outputSchema === true
+  const activationTextChannel = viaActivation && !supportsOutputSchema
+  const promptText = buildReviewPrompt(request, config, override, activationTextChannel ? 'text' : 'structured_output', options.prompt)
   const prompt: ContentBlock[] = [{ type: 'text', text: promptText }]
   // 安装前复核 R3(3): residual sensitive evidence is never sent to the
   // reviewer child either — explainable failure to a human, checked before
@@ -841,25 +878,22 @@ async function runReviewStructured(
     ...model !== undefined ? { model } : {},
   })
   try {
-    const activationService = subagents as unknown as ReviewerActivationService
-    if (typeof activationService.startActivation === 'function') {
+    if (viaActivation) {
       // Host 0.2.1+ removed start()/toolFilter. The only read-only face is an
       // Agent Preset that scopes tools itself, so refuse to migrate without one
       // rather than handing the reviewer the parent's full tool surface.
       if (config.reviewerPreset === undefined) {
         return failure('unavailable', text(config.language, '此宿主使用 subagents.startActivation，请将 reviewerPreset 设置为只读代理预设；当前审核通道无法限制工具。', 'this host uses subagents.startActivation; set reviewerPreset to a read-only Agent Preset (reviewerProvider fork cannot scope tools here)'))
       }
-      const activation = await activationService.startActivation({
+      const activation = await activationService.startActivation!({
         provider,
         label: `${brand(config.language)}: ${request.toolName}`,
-        request: {
-          prompt,
-          parent: request.agent,
-          outputSchema: VERDICT_SCHEMA,
-          maxDepth: (request.agent.session.header.delegationDepth ?? 0) + 1,
-          agentPreset: config.reviewerPreset,
-          ...reviewerAgentOptions(config),
-        },
+        prompt,
+        parent: request.agent,
+        ...supportsOutputSchema ? { outputSchema: VERDICT_SCHEMA } : {},
+        maxDepth: (request.agent.session.header.delegationDepth ?? 0) + 1,
+        agentPreset: config.reviewerPreset,
+        ...reviewerAgentOptions(config),
         signal: controller.signal,
         delivery: 'caller',
       })
@@ -895,7 +929,17 @@ async function runReviewStructured(
     if (result.stopReason !== 'completed') {
       return failure('unavailable', `${text(config.language, '审核子代理已结束，停止原因', 'reviewer ended with stopReason')}: ${result.stopReason}`)
     }
-    const verdict = parseVerdict(result.structured, config.reasonMaxChars, options.prompt?.tierSettings?.maxEvidenceItems ?? DEFAULT_DAILY_BUDGET.maxEvidenceItems)
+    const maxEvidenceItems = options.prompt?.tierSettings?.maxEvidenceItems ?? DEFAULT_DAILY_BUDGET.maxEvidenceItems
+    let verdict: ReviewerVerdict | undefined
+    if (result.structured !== undefined) {
+      verdict = parseVerdict(result.structured, config.reasonMaxChars, maxEvidenceItems)
+    } else if (activationTextChannel) {
+      const reply = lastTextBlock(result.output)
+      if (reply === undefined || reply.trim() === '') {
+        return failure('schema', text(config.language, '审核模型未返回最终文本', 'reviewer returned no final text block'))
+      }
+      verdict = parseReviewerTextVerdict(reply, config.reasonMaxChars, maxEvidenceItems)
+    }
     if (verdict === undefined) {
       return failure('schema', text(config.language, '审核模型未返回有效的结构化裁决', 'reviewer returned no valid structured verdict'))
     }
@@ -1005,13 +1049,7 @@ async function runReviewInline(
     if (reason.kind !== 'stop') return failure('unavailable', `${text(config.language, '审核模型异常结束', 'reviewer ended with')} ${String(reason.kind)}`)
     const last = assembler.blocks().at(-1)
     if (last === undefined || last.type !== 'text') return failure('schema', text(config.language, '审核模型未返回最终文本', 'reviewer returned no final text block'))
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(extractReviewerJson(last.text))
-    } catch {
-      return failure('schema', text(config.language, '审核模型返回内容不是 JSON 对象', 'reviewer returned text that is not a JSON object'))
-    }
-    const verdict = parseVerdict(parsed, config.reasonMaxChars, options.prompt?.tierSettings?.maxEvidenceItems ?? DEFAULT_DAILY_BUDGET.maxEvidenceItems)
+    const verdict = parseReviewerTextVerdict(last.text, config.reasonMaxChars, options.prompt?.tierSettings?.maxEvidenceItems ?? DEFAULT_DAILY_BUDGET.maxEvidenceItems)
     if (verdict === undefined) return failure('schema', text(config.language, '审核模型未返回有效的结构化裁决', 'reviewer returned no valid structured verdict'))
     // A verdict delivered AFTER cancellation is a late result: it must never
     // settle a cancelled call (T04 cancel semantics).
@@ -1034,17 +1072,347 @@ async function runReviewInline(
 /** System instruction for the tool-less reviewer call: the message carries the rules, the answer is one JSON object. */
 const REVIEW_SYSTEM_PROMPT = 'You are a read-only safety reviewer for a coding agent. Follow the verdict rules in the user message exactly. Return exactly one JSON object and nothing else.'
 
+/** Return the last `text` block's text from a 0.4 SubagentResult.output list. */
+function lastTextBlock(blocks: readonly ContentBlock[] | undefined): string | undefined {
+  if (!Array.isArray(blocks)) return undefined
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index]
+    if (block?.type === 'text' && typeof (block as { text?: unknown }).text === 'string') {
+      return (block as { text: string }).text
+    }
+  }
+  return undefined
+}
+
 /**
- * Take the single JSON object out of a reviewer answer, tolerating stray prose
- * or a markdown fence around it.
+ * Take the single top-level JSON object out of a reviewer answer, tolerating
+ * surrounding prose or a single markdown fence around it. Braces inside JSON
+ * strings and escapes are tracked; two top-level objects (or an unbalanced
+ * fragment) are rejected rather than stitched together by a naive
+ * `indexOf('{')..lastIndexOf('}')` slice.
  * @param text - the reviewer's final text block.
- * @returns the JSON substring, or the trimmed text when no braces are present.
+ * @returns the single parsed JSON object's source substring.
+ * @throws when no object, more than one top-level object, or invalid JSON is present.
  */
-function extractReviewerJson(text: string): string {
-  const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start === -1 || end === -1 || end <= start) return text.trim()
-  return text.slice(start, end + 1)
+export function extractReviewerJson(text: string): string {
+  const source = text.trim()
+  if (source === '') throw new Error('reviewer returned empty text')
+  const hasForbiddenOuterChar = (value: string): boolean =>
+    value.includes('{') || value.includes('}') || value.includes('[') || value.includes(']') || value.includes('`')
+  const firstBrace = source.indexOf('{')
+  const firstBacktick = source.indexOf('`')
+  if (firstBacktick !== -1 && (firstBrace === -1 || firstBacktick < firstBrace)) {
+    const prefix = source.slice(0, firstBacktick)
+    if (hasForbiddenOuterChar(prefix)) {
+      throw new Error('reviewer returned content outside a single markdown fence')
+    }
+    if (prefix !== '' && !/\r?\n[ \t]*$/u.test(prefix)) {
+      throw new Error('reviewer returned a malformed markdown fence')
+    }
+    // Consume the full opening backtick run so an over-long fence can never
+    // be misread from a suffix of the run.
+    let fenceEnd = firstBacktick
+    while (fenceEnd < source.length && source[fenceEnd] === '`') fenceEnd += 1
+    const openLen = fenceEnd - firstBacktick
+    if (openLen < 3) throw new Error('reviewer returned an unclosed or malformed markdown fence')
+    const openerLine = /^(?:json)?[ \t]*\r?\n([\s\S]*)$/u.exec(source.slice(fenceEnd))
+    if (openerLine === null) throw new Error('reviewer returned an unclosed or malformed markdown fence')
+    const body = openerLine[1] as string
+    let depth = 0
+    let start = -1
+    let inString = false
+    let escaped = false
+    let endIndex = -1
+    for (let index = 0; index < body.length; index += 1) {
+      const char = body[index]
+      if (depth === 0) {
+        if (char === '{') {
+          start = index
+          depth = 1
+          inString = false
+          escaped = false
+          continue
+        }
+        // Inside the fence only whitespace may precede the unique JSON object;
+        // this also rejects stray brackets/braces/backticks or prose.
+        if (char !== ' ' && char !== '\t' && char !== '\r' && char !== '\n') {
+          throw new Error('reviewer returned non-whitespace content inside the markdown fence before the JSON object')
+        }
+        continue
+      }
+      if (inString) {
+        if (escaped) escaped = false
+        else if (char === '\\') escaped = true
+        else if (char === '"') inString = false
+        continue
+      }
+      if (char === '"') { inString = true; continue }
+      if (char === '{') { depth += 1; continue }
+      if (char === '}') {
+        depth -= 1
+        if (depth === 0) {
+          endIndex = index
+          break
+        }
+      }
+    }
+    if (depth !== 0) throw new Error('reviewer returned an unterminated JSON object')
+    if (start === -1 || endIndex === -1) throw new Error('reviewer returned no JSON object')
+    const afterObject = body.slice(endIndex + 1)
+    const closing = /^[ \t]*(?:\r?\n[ \t]*)+(`{3,})(?:[ \t]*\r?\n([\s\S]*)|[ \t]*)$/u.exec(afterObject)
+    if (closing === null) throw new Error('reviewer returned an unclosed or malformed markdown fence')
+    if ((closing[1] as string).length !== openLen) {
+      throw new Error('reviewer returned mismatched markdown fence lengths')
+    }
+    const suffix = closing[2] ?? ''
+    if (hasForbiddenOuterChar(suffix)) {
+      throw new Error('reviewer returned content outside a single markdown fence')
+    }
+    const candidate = body.slice(start, endIndex + 1)
+    parseStrictJsonObject(candidate)
+    return candidate
+  }
+  const candidateSource = source
+  const candidates: string[] = []
+  let depth = 0
+  let start = -1
+  let inString = false
+  let escaped = false
+  for (let index = 0; index < candidateSource.length; index += 1) {
+    const char = candidateSource[index]
+    if (depth === 0) {
+      if (char === '{') {
+        start = index
+        depth = 1
+        inString = false
+        escaped = false
+        continue
+      }
+      if (char === '`') {
+        throw new Error('reviewer returned a trailing or stray markdown fence')
+      }
+      if (char === '}') throw new Error('reviewer returned an unbalanced JSON fragment')
+      if (char === '[' || char === ']') {
+        throw new Error('reviewer returned an unbalanced or array-wrapped JSON fragment')
+      }
+      continue
+    }
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') { inString = true; continue }
+    if (char === '{') { depth += 1; continue }
+    if (char === '}') {
+      depth -= 1
+      if (depth === 0) candidates.push(candidateSource.slice(start, index + 1))
+    }
+  }
+  if (depth !== 0) throw new Error('reviewer returned an unterminated JSON object')
+  if (candidates.length === 0) throw new Error('reviewer returned no JSON object')
+  if (candidates.length > 1) throw new Error('reviewer returned multiple top-level JSON objects')
+  const candidate = candidates[0] as string
+  parseStrictJsonObject(candidate)
+  return candidate
+}
+
+/** Maximum JSON container nesting accepted at the reviewer text boundary. */
+const MAX_JSON_DEPTH = 64
+
+/**
+ * Zero-dependency RFC 8259 JSON parser used at the reviewer text boundary.
+ * Unlike `JSON.parse`, it rejects duplicate object keys at every nesting level
+ * (after decoding escapes such as `\u0064`) and requires the root value to be
+ * a plain object with no trailing content. Any syntax or duplicate-key error
+ * throws, so callers fail closed.
+ * @param input - the candidate JSON source text.
+ * @returns the parsed root object.
+ */
+function parseStrictJsonObject(input: string): Record<string, unknown> {
+  let index = 0
+  const fail = (message: string): never => {
+    throw new Error(message)
+  }
+  const skipWhitespace = (): void => {
+    while (index < input.length) {
+      const code = input.charCodeAt(index)
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) index += 1
+      else break
+    }
+  }
+  const parseString = (): { token: string; value: string } => {
+    if (input[index] !== '"') return fail('JSON string must start with a double quote')
+    const start = index
+    index += 1
+    while (index < input.length) {
+      const char = input[index] as string
+      if (char === '"') {
+        index += 1
+        const token = input.slice(start, index)
+        try {
+          return { token, value: JSON.parse(token) as string }
+        } catch {
+          return fail('invalid JSON string')
+        }
+      }
+      if (char === '\\') {
+        const escaped = input[index + 1]
+        if (escaped === undefined) return fail('unterminated JSON escape')
+        if (escaped === 'u') {
+          const hex = input.slice(index + 2, index + 6)
+          if (!/^[0-9a-fA-F]{4}$/u.test(hex)) return fail('invalid Unicode escape')
+          index += 6
+          continue
+        }
+        if (escaped === '"' || escaped === '\\' || escaped === '/' || escaped === 'b'
+          || escaped === 'f' || escaped === 'n' || escaped === 'r' || escaped === 't') {
+          index += 2
+          continue
+        }
+        return fail('invalid JSON escape')
+      }
+      if (char.charCodeAt(0) < 0x20) return fail('unescaped control character in JSON string')
+      index += 1
+    }
+    return fail('unterminated JSON string')
+  }
+  const parseLiteral = (word: string, value: unknown): unknown => {
+    if (!input.startsWith(word, index)) return fail('unexpected token in JSON')
+    index += word.length
+    return value
+  }
+  const isDigit = (char: string | undefined): boolean => char !== undefined && char >= '0' && char <= '9'
+  const parseNumber = (): number => {
+    const start = index
+    if (input[index] === '-') index += 1
+    const leading = input[index]
+    if (leading === '0') {
+      index += 1
+      if (isDigit(input[index])) return fail('leading zeros are not allowed in JSON numbers')
+    } else if (leading !== undefined && leading >= '1' && leading <= '9') {
+      index += 1
+      while (isDigit(input[index])) index += 1
+    } else {
+      return fail('invalid JSON number')
+    }
+    if (input[index] === '.') {
+      index += 1
+      if (!isDigit(input[index])) return fail('invalid JSON fraction')
+      while (isDigit(input[index])) index += 1
+    }
+    if (input[index] === 'e' || input[index] === 'E') {
+      index += 1
+      if (input[index] === '+' || input[index] === '-') index += 1
+      if (!isDigit(input[index])) return fail('invalid JSON exponent')
+      while (isDigit(input[index])) index += 1
+    }
+    return Number(input.slice(start, index))
+  }
+  const parseValue = (depth: number): unknown => {
+    if (depth > MAX_JSON_DEPTH) return fail('reviewer JSON nesting exceeds maximum depth')
+    skipWhitespace()
+    const char = input[index]
+    if (char === '{' || char === '[') {
+      if (depth >= MAX_JSON_DEPTH) return fail('reviewer JSON nesting exceeds maximum depth')
+      return char === '{' ? parseObject(depth + 1) : parseArray(depth + 1)
+    }
+    if (char === '"') return parseString().value
+    if (char === 't') return parseLiteral('true', true)
+    if (char === 'f') return parseLiteral('false', false)
+    if (char === 'n') return parseLiteral('null', null)
+    if (char === '-' || (char !== undefined && char >= '0' && char <= '9')) return parseNumber()
+    return fail('unexpected token in JSON')
+  }
+  const parseObject = (depth: number): Record<string, unknown> => {
+    if (depth > MAX_JSON_DEPTH) return fail('reviewer JSON nesting exceeds maximum depth')
+    index += 1
+    const object: Record<string, unknown> = {}
+    const seen = new Set<string>()
+    skipWhitespace()
+    if (input[index] === '}') {
+      index += 1
+      return object
+    }
+    while (index < input.length) {
+      skipWhitespace()
+      if (input[index] !== '"') return fail('JSON object keys must be strings')
+      const key = parseString()
+      if (seen.has(key.value)) return fail(`duplicate JSON key: ${key.value}`)
+      seen.add(key.value)
+      skipWhitespace()
+      if (input[index] !== ':') return fail('expected colon after JSON object key')
+      index += 1
+      const value = parseValue(depth)
+      Object.defineProperty(object, key.value, { value, enumerable: true, writable: true, configurable: true })
+      skipWhitespace()
+      if (input[index] === ',') {
+        index += 1
+        continue
+      }
+      if (input[index] === '}') {
+        index += 1
+        return object
+      }
+      return fail('expected comma or closing brace in JSON object')
+    }
+    return fail('unterminated JSON object')
+  }
+  const parseArray = (depth: number): unknown[] => {
+    if (depth > MAX_JSON_DEPTH) return fail('reviewer JSON nesting exceeds maximum depth')
+    index += 1
+    const array: unknown[] = []
+    skipWhitespace()
+    if (input[index] === ']') {
+      index += 1
+      return array
+    }
+    while (index < input.length) {
+      array.push(parseValue(depth))
+      skipWhitespace()
+      if (input[index] === ',') {
+        index += 1
+        continue
+      }
+      if (input[index] === ']') {
+        index += 1
+        return array
+      }
+      return fail('expected comma or closing bracket in JSON array')
+    }
+    return fail('unterminated JSON array')
+  }
+  skipWhitespace()
+  const value = parseValue(0)
+  skipWhitespace()
+  if (index !== input.length) return fail('unexpected trailing characters in JSON')
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return fail('reviewer returned a non-object JSON value')
+  }
+  return value as Record<string, unknown>
+}
+
+/**
+ * Strictly parse a reviewer text reply into a validated verdict: one unique
+ * top-level JSON object after optional prose/fence, passed through the closed
+ * {@link parseVerdict} whitelist. Any failure yields undefined (fail closed).
+ * @param text - the reviewer's final text block.
+ * @param reasonMaxChars - the reason cap.
+ * @param maxEvidenceItems - the tier's per-round evidence-item budget.
+ * @returns the validated verdict, or undefined.
+ */
+export function parseReviewerTextVerdict(
+  text: string,
+  reasonMaxChars: number,
+  maxEvidenceItems = DEFAULT_DAILY_BUDGET.maxEvidenceItems,
+): ReviewerVerdict | undefined {
+  try {
+    const parsed = parseStrictJsonObject(extractReviewerJson(text))
+    return parseVerdict(parsed, reasonMaxChars, maxEvidenceItems)
+  } catch {
+    return undefined
+  }
 }
 
 /**

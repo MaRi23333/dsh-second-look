@@ -111,7 +111,10 @@ export function isUnmarkedHostVersion(version: string): boolean {
   if (rc02 !== null) return Number(rc02[1]) >= 0
   // 0.3.0-rc.2 accepts autoReview/* but drops the ignorable marker.
   // Probing the live log would leave an event that can prevent replay.
-  if (/^0\.3\.\d+(?:-.*)?$/.test(v)) return true
+  // DSH 0.4.0-rc.1 still drops `ignorable` in `dsh-session-store`, and
+  // `dsh-session-persistence` still refuses unknown event types that are not
+  // marked ignorable, so the whole 0.3.x/0.4.x lines remain unmarked.
+  if (/^0\.[34]\.\d+(?:-.*)?$/.test(v)) return true
   return false
 }
 

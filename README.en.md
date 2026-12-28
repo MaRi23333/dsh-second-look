@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/MaRi23333/dsh-second-look/actions/workflows/ci.yml"><img src="https://github.com/MaRi23333/dsh-second-look/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License: Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2%20%7C%200.3-4d6bfe?style=flat-square" alt="DeepSeek Harness 0.2 / 0.3" />
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2%20%7C%200.3%20%7C%200.4--rc-4d6bfe?style=flat-square" alt="DeepSeek Harness 0.2 / 0.3 / 0.4 RC" />
 </p>
 
 <p align="center">
@@ -30,17 +30,17 @@ If you want an AI to review shell commands while you approve file writes yoursel
 
 **Stepping away from your desk?** Pair Second Look with [ServerChan Watchdog](https://github.com/MaRi23333/dsh-serverchan-watchdog). Once configured, it sends a phone notification when a tool approval has been waiting in DSH longer than your chosen delay (five minutes by default). Return to DSH to approve or decline.
 
-> **0.1.7** has been tested on DSH `0.3.0-rc.4` and continues to support DSH 0.2. Configure a reviewer model you trust before use.
+> **0.1.8** supports default tool-free inline review on DSH `0.4.0-rc.1` and remains compatible with DSH `0.3.0-rc.4` and the 0.2 series. Configure a reviewer model you trust before use.
 
 ## Download and install
 
-The **0.1.7** release packages below support DSH `0.3.0-rc.4` and retain compatibility with DSH 0.2.
+The **0.1.8** installation options below cover the host versions listed above.
 
-1. In the sidebar, open **Plugins → Add plugin** and enter `dsh-second-look@latest`. To install this version specifically, enter `dsh-second-look@0.1.7`.
+1. In the sidebar, open **Plugins → Add plugin** and enter `dsh-second-look@latest`. To install this version specifically, enter `dsh-second-look@0.1.8`.
 2. Select **Enable now** after installation. If a restart is requested, choose **Quit** from the application menu and reopen DSH.
 3. Look for **Settings → Second Look** to confirm it is enabled.
 
-**Prefer a download?** [Download dsh-second-look-0.1.7.tgz](https://github.com/MaRi23333/dsh-second-look/releases/download/v0.1.7/dsh-second-look-0.1.7.tgz). Leave it packed and enter its full path in the same **Add plugin** box, then enable it as above. [View on npm](https://www.npmjs.com/package/dsh-second-look)
+**Prefer a download?** [Download dsh-second-look-0.1.8.tgz](https://github.com/MaRi23333/dsh-second-look/releases/download/v0.1.8/dsh-second-look-0.1.8.tgz). Leave it packed and enter its full path in the same **Add plugin** box, then enable it as above. [View on npm](https://www.npmjs.com/package/dsh-second-look)
 
 <details>
 <summary>Install with the desktop CLI</summary>
@@ -48,11 +48,11 @@ The **0.1.7** release packages below support DSH `0.3.0-rc.4` and retain compati
 Start DSH Desktop once, select **Manage dsh Command… → Install** from the application menu, then quit the app. In a new terminal, run:
 
 ```sh
-dsh plugin --profile desktop add dsh-second-look@0.1.7
+dsh plugin --profile desktop add dsh-second-look@0.1.8
 dsh plugin --profile desktop list
 ```
 
-Once you see `dsh-second-look@0.1.7`, reopen Desktop and enable the plugin. Use the `dsh` command bundled with Desktop; a standalone CLI installed with npm or run with `npx` cannot manage desktop plugins.
+Once you see `dsh-second-look@0.1.8`, reopen Desktop and enable the plugin. Use the `dsh` command bundled with Desktop; a standalone CLI installed with npm or run with `npx` cannot manage desktop plugins.
 
 </details>
 

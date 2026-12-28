@@ -10,7 +10,7 @@ for (const file of paths) {
   assert(file === 'package.json' || manifest.files.some(root => file === root || file.startsWith(`${root}/`)), `Unexpected packed file: ${file}`)
   assert(!/(^|\/)(?:node_modules|\.git|HANDOFF\.md|\.env(?:\.|$))/.test(file), `Internal file in package: ${file}`)
 }
-for (const required of ['lib/index.js', 'lib/client.js', 'lib/types/index.d.ts', 'cordis.patch.yml', 'README.md', 'README.en.md', 'assets/brand/logo.png', 'assets/readme/hero.png', 'LICENSE', 'THIRD-PARTY-SOURCES.md']) {
+for (const required of ['lib/index.js', 'lib/client.js', 'lib/types/index.d.ts', 'cordis.patch.yml', 'README.md', 'README.en.md', 'CHANGELOG.md', 'assets/brand/logo.png', 'assets/readme/hero.png', 'LICENSE', 'THIRD-PARTY-SOURCES.md']) {
   assert(paths.has(required), `Missing packed file: ${required}`)
 }
 console.log(`Verified ${pack.name}@${pack.version}: ${paths.size} files`)

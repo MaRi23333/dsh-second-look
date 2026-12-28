@@ -1,6 +1,6 @@
 {
   "name": "dsh-second-look",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "publishConfig": { "access": "public" },
   "description": "Second Look (过目): per-session routine and enhanced review for DeepSeek Harness.",
   "type": "module",
@@ -23,6 +23,7 @@
     "THIRD-PARTY-SOURCES.md",
     "LICENSE",
     "README.en.md",
+    "CHANGELOG.md",
     "assets"
   ],
   "dsh": {
@@ -50,7 +51,9 @@
     "build": "tsdown && tsc -p tsconfig.json --emitDeclarationOnly && node scripts/fix-dts.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run",
-    "lint": "oxlint src test scripts"
+    "lint": "oxlint src test scripts",
+    "smoke": "node scripts/smoke.mjs",
+    "check:pack": "node scripts/check-pack.mjs"
   },
   "dependencies": {
     "zod": "^4.4.3"

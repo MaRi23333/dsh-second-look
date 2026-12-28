@@ -176,19 +176,6 @@ export declare function renderEvidenceRounds(rounds: readonly EvidenceRoundRecor
  * @returns the exact prompt text block.
  */
 export declare function buildReviewPrompt(request: ReviewRequest, config: ResolvedConfig, override?: OverrideContext, verdictChannel?: 'structured_output' | 'text', options?: ReviewPromptOptions): string;
-/**
- * Validate the provider-validated structured capture against the closed
- * verdict vocabulary. The subagent seam validates against the schema, but its
- * result is typed `unknown`; this is the boundary that narrows it. A
- * `need_evidence` verdict must carry a structurally valid, budget-fitting
- * evidence request — anything outside the restricted probe vocabulary makes
- * the WHOLE verdict invalid (structure failure → explainable human handoff),
- * never a partially executed request.
- * @param value - the captured structured value.
- * @param reasonMaxChars - the reason cap.
- * @param maxEvidenceItems - the tier's per-round evidence-item budget.
- * @returns the verdict, or undefined when the value cannot be a verdict.
- */
 export declare function parseVerdict(value: unknown, reasonMaxChars: number, maxEvidenceItems?: number): ReviewerVerdict | undefined;
 /** Per-attempt options: deadline override and prompt composition (T03). */
 export interface ReviewAttemptOptions {
@@ -227,6 +214,27 @@ export declare function requireIndependentReviewer(config: ResolvedConfig): stri
  * @returns the verdict or the failure.
  */
 export declare function runReview(ctx: Context, config: ResolvedConfig, request: ReviewRequest, reviewerSessions: ReviewerChildren, override?: OverrideContext, options?: ReviewAttemptOptions): Promise<ReviewResolution>;
+/**
+ * Take the single top-level JSON object out of a reviewer answer, tolerating
+ * surrounding prose or a single markdown fence around it. Braces inside JSON
+ * strings and escapes are tracked; two top-level objects (or an unbalanced
+ * fragment) are rejected rather than stitched together by a naive
+ * `indexOf('{')..lastIndexOf('}')` slice.
+ * @param text - the reviewer's final text block.
+ * @returns the single parsed JSON object's source substring.
+ * @throws when no object, more than one top-level object, or invalid JSON is present.
+ */
+export declare function extractReviewerJson(text: string): string;
+/**
+ * Strictly parse a reviewer text reply into a validated verdict: one unique
+ * top-level JSON object after optional prose/fence, passed through the closed
+ * {@link parseVerdict} whitelist. Any failure yields undefined (fail closed).
+ * @param text - the reviewer's final text block.
+ * @param reasonMaxChars - the reason cap.
+ * @param maxEvidenceItems - the tier's per-round evidence-item budget.
+ * @returns the validated verdict, or undefined.
+ */
+export declare function parseReviewerTextVerdict(text: string, reasonMaxChars: number, maxEvidenceItems?: number): ReviewerVerdict | undefined;
 /**
  * Mint one verdict id. Wrapped for testability (audit uniqueness is a UUID).
  * @returns a fresh branded id.
