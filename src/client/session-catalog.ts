@@ -41,21 +41,52 @@ export interface CatalogHost {
   }
 }
 
+/** Optional request budget so tests can use shorter timers or fake timers. */
+export interface SessionCatalogOptions {
+  /** Timeout for the permission catalog RPC; defaults to 10_000 ms. */
+  catalogTimeoutMs?: number
+  /** Backward-compatible alias for `catalogTimeoutMs`. */
+  requestTimeoutMs?: number
+}
+
 export class SessionCatalog {
+  /** The catalog RPC should not leave the picker in a permanent loading state. */
+  static readonly DEFAULT_CATALOG_TIMEOUT_MS = 10_000
+  static readonly DEFAULT_REQUEST_TIMEOUT_MS = 10_000
   readonly store = snapshotStore<CatalogState>({ value: null, connected: false, error: false, revision: 0 })
-  private readonly stopCatalog: () => void
-  private readonly stopGeneration: () => void
+  private stopCatalog: () => void = () => undefined
+  private stopGeneration: () => void = () => undefined
   private generationId: number | undefined
   private epoch = 0
   private disposed = false
-  constructor(private readonly host: CatalogHost) {
-    this.stopCatalog = host.remote.$on('permission-presets/catalog-changed', () => this.refresh())
-    this.stopGeneration = host.connection.generation.subscribe(() => this.syncGeneration())
+  private readonly catalogTimeoutMs: number
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  constructor(private readonly host: CatalogHost, options: SessionCatalogOptions | number = {}) {
+    this.catalogTimeoutMs = typeof options === 'number'
+      ? options
+      : options.catalogTimeoutMs ?? options.requestTimeoutMs ?? SessionCatalog.DEFAULT_CATALOG_TIMEOUT_MS
+    try {
+      this.stopCatalog = host.remote.$on('permission-presets/catalog-changed', () => this.retry())
+    } catch {
+      // Event forwarding may be unavailable on passive contexts; the catalog
+      // still reads once and keeps the picker usable.
+    }
+    try {
+      this.stopGeneration = host.connection.generation.subscribe(() => this.syncGeneration())
+    } catch {
+      // A broken generation observable must not fail the whole client plugin.
+    }
     this.syncGeneration()
   }
   private syncGeneration(): void {
     if (this.disposed) return
-    const id = this.host.connection.generation.getSnapshot()?.id
+    let id: number | undefined
+    try {
+      id = this.host.connection.generation.getSnapshot()?.id
+    } catch {
+      this.publish(null, true)
+      return
+    }
     if (id === this.generationId && this.epoch > 0) return
     this.generationId = id
     ++this.epoch
@@ -65,34 +96,96 @@ export class SessionCatalog {
   private publish(value: PermissionCatalog | null, error: boolean): void {
     this.store.set({ value, error, connected: this.generationId !== undefined, revision: this.store.getSnapshot().revision + 1 })
   }
+  /** Degraded background failures keep the error snapshot stable so open native menus/dialogs stay mounted. */
+  private failRead(preserveError: boolean): void {
+    if (preserveError) {
+      const current = this.store.getSnapshot()
+      if (current.value === null && current.error === true) return
+    }
+    this.publish(null, true)
+  }
   /** Withdraw stale rows immediately; only the newest same-generation read may settle. */
   refresh = (): void => {
+    this.runRead(false)
+  }
+  /** Degraded-state retry: keep the current error snapshot until a valid catalog actually arrives. */
+  retry = (): void => {
+    const current = this.store.getSnapshot()
+    this.runRead(current.value === null && current.connected && current.error)
+  }
+  private runRead(preserveError: boolean): void {
     if (this.disposed) return
-    const id = this.host.connection.generation.getSnapshot()?.id
+    let id: number | undefined
+    try {
+      id = this.host.connection.generation.getSnapshot()?.id
+    } catch {
+      this.failRead(preserveError)
+      return
+    }
     if (id !== this.generationId) { this.syncGeneration(); return }
     if (id === undefined) return
+    const generationId = id
     const epoch = ++this.epoch
-    this.publish(null, false)
-    const presets = this.host.remote.permissionPresets
+    if (!preserveError) this.publish(null, false)
+    let presets: PermissionPresetsCatalog | undefined
+    try {
+      presets = this.host.remote.permissionPresets
+    } catch {
+      // Cordis 4.3 associated-service getters can throw; surface a retryable
+      // error instead of freezing the store in the loading state.
+      this.failRead(preserveError)
+      return
+    }
     if (typeof presets?.catalog !== 'function') {
       // The associated remote namespace is not ready yet; a later refresh
       // (triggered when the service arrives) retries the read.
-      this.publish(null, true)
+      this.failRead(preserveError)
       return
     }
-    void Promise.resolve().then(() => presets.catalog()).then(result => {
-      if (!this.accepts(epoch, id)) return
-      this.publish(result.ok ? result.value : null, !result.ok)
-    }).catch(() => { if (this.accepts(epoch, id)) this.publish(null, true) })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<{ ok: false; error: { code: string; message: string } }>(resolve => {
+      timer = setTimeout(() => {
+        if (timer !== undefined) this.timers.delete(timer)
+        resolve({ ok: false, error: { code: 'timeout', message: 'permission catalog request timed out' } })
+      }, this.catalogTimeoutMs)
+      this.timers.add(timer)
+    })
+    const read = Promise.resolve().then(() => presets.catalog())
+    const settle = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        this.timers.delete(timer)
+      }
+    }
+    void Promise.race([read, timeout]).then(result => {
+      settle()
+      if (!this.accepts(epoch, generationId)) return
+      const value = result?.ok === true ? result.value : undefined
+      if (Array.isArray(value?.options)) {
+        this.publish(value, false)
+      } else {
+        this.failRead(preserveError)
+      }
+    }).catch(() => {
+      settle()
+      if (this.accepts(epoch, generationId)) this.failRead(preserveError)
+    })
   }
   private accepts(epoch: number, id: number): boolean {
-    return !this.disposed && epoch === this.epoch && id === this.host.connection.generation.getSnapshot()?.id
+    if (this.disposed || epoch !== this.epoch) return false
+    try {
+      return id === this.host.connection.generation.getSnapshot()?.id
+    } catch {
+      return false
+    }
   }
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
     ++this.epoch
-    this.stopCatalog()
-    this.stopGeneration()
+    for (const timer of this.timers) clearTimeout(timer)
+    this.timers.clear()
+    try { this.stopCatalog() } catch { /* already stopped */ }
+    try { this.stopGeneration() } catch { /* already stopped */ }
   }
 }

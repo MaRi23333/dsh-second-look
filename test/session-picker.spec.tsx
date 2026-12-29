@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { SessionPicker, type SessionPickerProps } from '../src/client/SessionPicker.tsx'
 import { accessEn, accessZh } from '../src/client/session-locales.ts'
-import { snapshotStore, type CatalogState } from '../src/client/session-catalog.ts'
+import { SessionCatalog, snapshotStore, type CatalogHost, type CatalogState } from '../src/client/session-catalog.ts'
 import { apply, inject as clientInject } from '../src/client/index.ts'
 import type { Context } from '@deepseek-ai/cordis'
 
@@ -103,6 +103,309 @@ it('ignores a previous session pending result and ignores completion after unmou
   await choose('second-look-daily'); await act(async () => root.render(null)); await act(async () => settle(false)); expect(el.textContent).toBe('')
 })
 
+it('falls back to the native three presets when the catalog fails and still retries', async () => {
+  value = 'second-look-daily'
+  store.set({ value: null, connected: true, error: true, revision: 3 } as CatalogState)
+  await render({ t: translator(accessZh) })
+  const trigger = el.querySelector<HTMLButtonElement>('.sl-permission')
+  expect(trigger?.disabled).toBe(false)
+  await click('.sl-permission')
+  expect(retry).toHaveBeenCalledOnce()
+  expect(el.querySelector('[role="menu"]')).not.toBeNull()
+  const fallback = [...el.querySelectorAll('[data-preset]')].map(node => node.getAttribute('data-preset'))
+  expect(fallback).toEqual(['read-only', 'workspace-write', 'danger-full-access'])
+  for (const id of fallback) expect(el.querySelector(`[data-preset="${id}"] svg`)).not.toBeNull()
+  expect(el.textContent).toContain('仅可查看')
+  expect(el.textContent).toContain('工作区内修改')
+  expect(el.textContent).toContain('完全权限')
+  await click('[data-preset="read-only"]')
+  expect(select).toHaveBeenCalledExactlyOnceWith('read-only')
+  await click('.sl-permission')
+  await click('[data-preset="danger-full-access"]')
+  expect(select).toHaveBeenCalledOnce()
+  expect(el.querySelector('[role="dialog"]')?.textContent).toContain('完全权限')
+  await click('[role="dialog"] input')
+  await click('[role="dialog"] button:last-child')
+  expect(select).toHaveBeenLastCalledWith('danger-full-access')
+})
+
+it('keeps the degraded native fallback menu and risk dialog stable with a real catalog retry', async () => {
+  value = 'second-look-daily'
+  const generation = snapshotStore<{ id: number } | undefined>({ id: 1 })
+  const remotes: CatalogHost['remote'][] = [
+    {
+      $on: () => () => undefined,
+      get permissionPresets(): never {
+        throw new Error('cannot get property "remote:permissionPresets" without inject')
+      },
+    },
+    { $on: () => () => undefined, permissionPresets: undefined },
+  ]
+  for (const remote of remotes) {
+    const catalog = new SessionCatalog({ connection: { generation }, remote })
+    try {
+      expect(catalog.store.getSnapshot()).toMatchObject({ value: null, connected: true, error: true })
+      const revision = catalog.store.getSnapshot().revision
+      await render({ catalogStore: catalog.store, retryCatalog: catalog.retry, t: translator(accessZh) })
+      const trigger = el.querySelector<HTMLButtonElement>('.sl-permission')
+      expect(trigger?.disabled).toBe(false)
+      await click('.sl-permission')
+      expect(catalog.store.getSnapshot().revision).toBe(revision)
+      expect(el.querySelector('[role="menu"]')).not.toBeNull()
+      await click('[data-preset="read-only"]')
+      expect(select).toHaveBeenLastCalledWith('read-only')
+      await click('.sl-permission')
+      expect(el.querySelector('[role="menu"]')).not.toBeNull()
+      await click('[data-preset="danger-full-access"]')
+      expect(select).toHaveBeenCalledTimes(1)
+      expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+      await click('[role="dialog"] input')
+      await click('[role="dialog"] button:last-child')
+      expect(select).toHaveBeenLastCalledWith('danger-full-access')
+      select.mockClear()
+    } finally {
+      catalog.dispose()
+    }
+  }
+})
+
+it('keeps the degraded native menu and risk dialog open while real catalog retries hang, time out or fail, then upgrades on success', async () => {
+  value = 'second-look-daily'
+  const fullCatalog = {
+    options: ['read-only', 'workspace-write', 'danger-full-access', 'auto', 'second-look-daily', 'second-look-strict'].map(value => ({ value, name: value })),
+    defaultOptions: ['read-only', 'workspace-write', 'danger-full-access'].map(value => ({ value, name: value })),
+    defaultPreset: 'read-only',
+  }
+  const generation = snapshotStore<{ id: number } | undefined>({ id: 1 })
+  let mode: 'reject' | 'hang' | 'success' = 'reject'
+  const catalogRead = vi.fn(async () => {
+    if (mode === 'reject') throw new Error('offline')
+    if (mode === 'hang') return await new Promise<never>(() => undefined)
+    return { ok: true as const, value: fullCatalog }
+  })
+  const catalog = new SessionCatalog({
+    connection: { generation },
+    remote: { $on: () => () => undefined, permissionPresets: { catalog: catalogRead } },
+  }, { catalogTimeoutMs: 25 })
+  try {
+    for (let n = 0; n < 6; n += 1) await Promise.resolve()
+    expect(catalog.store.getSnapshot()).toMatchObject({ value: null, connected: true, error: true })
+    const revision = catalog.store.getSnapshot().revision
+    await render({ catalogStore: catalog.store, retryCatalog: catalog.retry, t: translator(accessZh) })
+
+    mode = 'hang'
+    await click('.sl-permission')
+    expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(false)
+    expect(el.textContent).not.toContain('加载权限')
+    expect(el.querySelector('[role="menu"]')).not.toBeNull()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+    expect(catalog.store.getSnapshot().revision).toBe(revision)
+    expect(el.querySelector('[role="menu"]')).not.toBeNull()
+    expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(false)
+    expect(el.textContent).not.toContain('加载权限')
+
+    await click('.sl-permission')
+    expect(el.querySelector('[role="menu"]')).toBeNull()
+    await click('.sl-permission')
+    expect(el.querySelector('[role="menu"]')).not.toBeNull()
+    await click('[data-preset="danger-full-access"]')
+    expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+    expect(catalog.store.getSnapshot().revision).toBe(revision)
+    expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+    expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(true)
+    await click('[role="dialog"] input')
+    await click('[role="dialog"] button:last-child')
+    expect(select).toHaveBeenLastCalledWith('danger-full-access')
+
+    mode = 'success'
+    await render({ catalogStore: catalog.store, retryCatalog: catalog.retry, t: translator(accessZh) })
+    await click('.sl-permission')
+    await act(async () => { for (let n = 0; n < 8; n += 1) await Promise.resolve() })
+    expect(catalog.store.getSnapshot().error).toBe(false)
+    expect(catalog.store.getSnapshot().value).not.toBeNull()
+    expect(catalog.store.getSnapshot().revision).toBeGreaterThan(revision)
+    if (el.querySelector('[role="menu"]') === null) await click('.sl-permission')
+    expect(el.querySelector('[data-preset="second-look-daily"]')).not.toBeNull()
+    expect(el.querySelector('[data-preset="second-look-strict"]')).not.toBeNull()
+    expect(el.textContent).toContain('日常审查')
+    expect(el.textContent).toContain('加强审查')
+  } finally {
+    catalog.dispose()
+  }
+})
+
+it('keeps the degraded native menu and risk dialog open after a host catalog-changed event during an in-flight hung retry', async () => {
+  value = 'second-look-daily'
+  const generation = snapshotStore<{ id: number } | undefined>({ id: 1 })
+  let changed!: () => void
+  let mode: 'reject' | 'hang' | 'success' = 'reject'
+  const fullCatalog = () => ({
+    options: ['read-only', 'workspace-write', 'danger-full-access', 'auto', 'second-look-daily', 'second-look-strict'].map(value => ({ value, name: value })),
+    defaultOptions: ['read-only', 'workspace-write', 'danger-full-access'].map(value => ({ value, name: value })),
+    defaultPreset: 'read-only',
+  })
+  const read = vi.fn(async () => {
+    if (mode === 'reject') throw new Error('offline')
+    if (mode === 'hang') return await new Promise<never>(() => undefined)
+    return { ok: true as const, value: fullCatalog() }
+  })
+  const catalog = new SessionCatalog({
+    connection: { generation },
+    remote: { $on: (_name, fn) => { changed = fn; return () => undefined }, permissionPresets: { catalog: read } },
+  }, { catalogTimeoutMs: 25 })
+  const flush = async (): Promise<void> => { for (let n = 0; n < 8; n += 1) await Promise.resolve() }
+  try {
+    await act(async () => { await flush() })
+    expect(catalog.store.getSnapshot()).toMatchObject({ value: null, connected: true, error: true })
+    const degradedRevision = catalog.store.getSnapshot().revision
+    await render({ catalogStore: catalog.store, retryCatalog: catalog.retry, t: translator(accessZh) })
+
+    mode = 'hang'
+    await click('.sl-permission')
+    expect(el.querySelector('[role="menu"]')).not.toBeNull()
+    await click('[data-preset="danger-full-access"]')
+    expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+    const held = (): void => {
+      expect(catalog.store.getSnapshot()).toMatchObject({ value: null, connected: true, error: true, revision: degradedRevision })
+      expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+      expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(true)
+      expect(el.textContent).not.toContain('加载权限')
+      expect(select).not.toHaveBeenCalled()
+    }
+    held()
+    // Path 1a: host catalog-changed events while the in-flight retry is still hung.
+    await act(async () => { changed(); changed(); await flush() })
+    held()
+    // Path 2: host catalog-changed event whose new catalog read rejects/fails.
+    mode = 'reject'
+    await act(async () => { changed(); await flush() })
+    held()
+    // Path 1b: host catalog-changed event whose new catalog read stays hung and times out.
+    mode = 'hang'
+    await act(async () => { changed(); await new Promise(resolve => setTimeout(resolve, 80)) })
+    held()
+
+    await click('[role="dialog"] input')
+    await click('[role="dialog"] button:last-child')
+    expect(select).toHaveBeenCalledExactlyOnceWith('danger-full-access')
+    expect(el.querySelector('[role="dialog"]')).toBeNull()
+    select.mockClear()
+
+    mode = 'hang'
+    await click('.sl-permission')
+    await click('[data-preset="danger-full-access"]')
+    expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+    expect(select).not.toHaveBeenCalled()
+    mode = 'success'
+    await act(async () => { changed(); await flush() })
+    expect(catalog.store.getSnapshot().error).toBe(false)
+    expect(catalog.store.getSnapshot().value).not.toBeNull()
+    expect(catalog.store.getSnapshot().revision).toBeGreaterThan(degradedRevision)
+    expect(el.querySelector('[role="dialog"]')).toBeNull()
+    expect(select).not.toHaveBeenCalled()
+    await click('.sl-permission')
+    expect(el.querySelector('[data-preset="second-look-daily"]')).not.toBeNull()
+    expect(el.querySelector('[data-preset="second-look-strict"]')).not.toBeNull()
+    expect(el.textContent).toContain('日常审查')
+    expect(el.textContent).toContain('加强审查')
+
+    await click('[data-preset="danger-full-access"]')
+    expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+    const liveRevision = catalog.store.getSnapshot().revision
+    mode = 'hang'
+    await act(async () => { changed(); await flush() })
+    expect(catalog.store.getSnapshot()).toMatchObject({ value: null, connected: true, error: false })
+    expect(catalog.store.getSnapshot().revision).toBeGreaterThan(liveRevision)
+    expect(el.querySelector('[role="dialog"]')).toBeNull()
+    expect(el.querySelector('[role="menu"]')).toBeNull()
+    expect(select).not.toHaveBeenCalled()
+
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+    expect(catalog.store.getSnapshot()).toMatchObject({ value: null, connected: true, error: true })
+    mode = 'hang'
+    await click('.sl-permission')
+    await click('[data-preset="danger-full-access"]')
+    expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+    await render({ sessionKey: 'session-b', catalogStore: catalog.store, retryCatalog: catalog.retry, t: translator(accessZh) })
+    expect(el.querySelector('[role="dialog"]')).toBeNull()
+    expect(el.querySelector('[role="menu"]')).toBeNull()
+
+    await click('.sl-permission')
+    await click('[data-preset="danger-full-access"]')
+    expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+    await act(async () => { generation.set({ id: 2 }); await flush() })
+    expect(el.querySelector('[role="dialog"]')).toBeNull()
+    expect(el.querySelector('[role="menu"]')).toBeNull()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+    expect(catalog.store.getSnapshot()).toMatchObject({ value: null, connected: true, error: true })
+    await click('.sl-permission')
+    await click('[data-preset="danger-full-access"]')
+    expect(el.querySelector('[role="dialog"]')).not.toBeNull()
+    await act(async () => { generation.set(undefined); await flush() })
+    expect(el.querySelector('[role="dialog"]')).toBeNull()
+    expect(el.querySelector('[role="menu"]')).toBeNull()
+    const offline = el.querySelector<HTMLButtonElement>('.sl-permission')
+    expect(offline?.disabled).toBe(true)
+    expect(offline?.textContent).toContain('权限连接已断开')
+  } finally {
+    catalog.dispose()
+  }
+})
+
+it('recovers from a hung preset switch after the select timeout', async () => {
+  vi.useFakeTimers()
+  try {
+    select.mockImplementationOnce(() => new Promise<boolean>(() => undefined))
+    await render()
+    await choose('second-look-daily')
+    expect(select).toHaveBeenCalledWith('second-look-daily')
+    expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(false)
+    expect(el.textContent).toContain(accessEn['review.timeout'])
+    expect(el.textContent).not.toContain(accessEn['review.failed'])
+    await render({ t: translator(accessZh) })
+    expect(el.textContent).toContain(accessZh['review.timeout'])
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it.each([true, false])('keeps the newer selection when a timed-out old switch later resolves %s', async lateResult => {
+  vi.useFakeTimers()
+  try {
+    let settleDaily!: (ok: boolean) => void
+    select.mockImplementationOnce(() => new Promise<boolean>(resolve => { settleDaily = resolve }))
+    await render({ t: translator(accessZh) })
+    await choose('second-look-daily')
+    expect(select).toHaveBeenLastCalledWith('second-look-daily')
+    expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(false)
+    expect(el.textContent).toContain(accessZh['review.timeout'])
+    expect(el.textContent).not.toContain(accessZh['review.failed'])
+
+    await choose('second-look-strict')
+    expect(select).toHaveBeenLastCalledWith('second-look-strict')
+    value = 'second-look-strict'
+    await render({ t: translator(accessZh) })
+    expect(el.textContent).not.toContain(accessZh['review.timeout'])
+    expect(el.textContent).not.toContain(accessZh['review.failed'])
+    expect(el.querySelector('.sl-permission-label')?.textContent).toBe('加强审查')
+    expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(false)
+
+    await act(async () => { settleDaily(lateResult) })
+    await act(async () => { await Promise.resolve() })
+    expect(el.querySelector('.sl-permission-label')?.textContent).toBe('加强审查')
+    expect(el.textContent).not.toContain(accessZh['review.timeout'])
+    expect(el.textContent).not.toContain(accessZh['review.failed'])
+    expect(el.querySelector<HTMLButtonElement>('.sl-permission')?.disabled).toBe(false)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('registers the official shadow slot, commands only its bound session, and releases resources', async () => {
   const disposals: (() => void)[] = []
   const commandA = vi.fn(async () => ({ ok: true, value: { matched: true } }))
@@ -199,5 +502,100 @@ it('resolves remote:permissionPresets first and refreshes when the namespace arr
   for (let n = 0; n < 6; n += 1) await Promise.resolve()
   expect(injected('session-a').catalogStore.getSnapshot().value?.options[0]?.value).toBe('colon')
   expect(injected('session-a').catalogStore.getSnapshot().error).toBe(false)
+  for (const stop of disposals.reverse()) stop()
+})
+
+it('never touches a throwing Cordis 4.3 associated getter when remote:permissionPresets is ready', async () => {
+  const disposals: (() => void)[] = []
+  const generation = snapshotStore<{ id: number } | undefined>({ id: 1 })
+  const colonCatalog = { options: [{ value: 'colon', name: 'colon' }], defaultOptions: [], defaultPreset: 'colon' }
+  let injected!: (id: string) => { catalogStore: { getSnapshot: () => { value: { options: { value: string }[] } | null; connected: boolean; error: boolean } } }
+  let associatedReads = 0
+  const remoteBase = {
+    $on: () => () => undefined,
+    get permissionPresets() {
+      associatedReads += 1
+      throw new Error('cannot get property "remote:permissionPresets" without inject')
+    },
+  }
+  const context = {
+    locale: { register: () => () => undefined, bind: () => translator(accessEn) },
+    effect: (fn: () => void | (() => void)) => { const stop = fn(); if (stop) disposals.push(stop) },
+    get: (name: string) => {
+      if (name === 'connection') return { generation }
+      if (name === 'remote:permissionPresets') return { catalog: async () => ({ ok: true, value: colonCatalog }) }
+      if (name === 'remote.permissionPresets') return undefined
+      return undefined
+    },
+    on: () => () => undefined,
+    remote: remoteBase,
+    sessions: { binding: () => undefined, scope: () => undefined },
+    slots: {
+      inject: (_name: string, fn: () => () => void) => { disposals.push(fn()) },
+      register: (options: { name: string; inject: (id: string) => unknown }) => {
+        if (options.name === 'conversation.input.permission') injected = options.inject as typeof injected
+        return () => undefined
+      },
+    },
+  }
+  expect(() => apply(context as unknown as Context)).not.toThrow()
+  for (let n = 0; n < 6; n += 1) await Promise.resolve()
+  expect(associatedReads).toBe(0)
+  expect(injected('session-a').catalogStore.getSnapshot().value?.options[0]?.value).toBe('colon')
+  expect(injected('session-a').catalogStore.getSnapshot().error).toBe(false)
+  for (const stop of disposals.reverse()) stop()
+})
+
+it('survives a throwing Cordis 4.3 associated getter when connection and permissionPresets arrive late', async () => {
+  const disposals: (() => void)[] = []
+  const generation = snapshotStore<{ id: number } | undefined>(undefined)
+  const colonCatalog = { options: [{ value: 'colon-late', name: 'colon-late' }], defaultOptions: [], defaultPreset: 'colon-late' }
+  let colonService: { catalog: () => Promise<{ ok: true; value: typeof colonCatalog }> } | undefined
+  let injected!: (id: string) => { catalogStore: { getSnapshot: () => { value: { options: { value: string }[] } | null; connected: boolean; error: boolean } } }
+  let serviceListener: ((name: string) => void) | undefined
+  const remoteBase = {
+    $on: () => () => undefined,
+    get permissionPresets() {
+      throw new Error('cannot get property "remote:permissionPresets" without inject')
+    },
+  }
+  const context = {
+    locale: { register: () => () => undefined, bind: () => translator(accessEn) },
+    effect: (fn: () => void | (() => void)) => { const stop = fn(); if (stop) disposals.push(stop) },
+    get: (name: string) => {
+      if (name === 'connection') return { generation }
+      if (name === 'remote:permissionPresets') return colonService
+      if (name === 'remote.permissionPresets') return undefined
+      return undefined
+    },
+    on: (name: string, listener: (key: string) => void) => {
+      if (name === 'internal/service') serviceListener = listener
+      return () => undefined
+    },
+    remote: remoteBase,
+    sessions: { binding: () => undefined, scope: () => undefined },
+    slots: {
+      inject: (_name: string, fn: () => () => void) => { disposals.push(fn()) },
+      register: (options: { name: string; inject: (id: string) => unknown }) => {
+        if (options.name === 'conversation.input.permission') injected = options.inject as typeof injected
+        return () => undefined
+      },
+    },
+  }
+  expect(() => apply(context as unknown as Context)).not.toThrow()
+  for (let n = 0; n < 6; n += 1) await Promise.resolve()
+  expect(injected('session-a').catalogStore.getSnapshot().connected).toBe(false)
+  generation.set({ id: 1 })
+  for (let n = 0; n < 6; n += 1) await Promise.resolve()
+  const degraded = injected('session-a').catalogStore.getSnapshot()
+  expect(degraded.connected).toBe(true)
+  expect(degraded.value).toBeNull()
+  expect(degraded.error).toBe(true)
+  colonService = { catalog: async () => ({ ok: true, value: colonCatalog }) }
+  serviceListener?.('remote:permissionPresets')
+  for (let n = 0; n < 6; n += 1) await Promise.resolve()
+  const loaded = injected('session-a').catalogStore.getSnapshot()
+  expect(loaded.error).toBe(false)
+  expect(loaded.value?.options[0]?.value).toBe('colon-late')
   for (const stop of disposals.reverse()) stop()
 })

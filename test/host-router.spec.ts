@@ -127,4 +127,22 @@ describe('settings routes against the REAL host router (安装前复核 R1)', ()
     expect(tier.written.status).toBe(200)
     expect(String(tier.written.body)).toContain('strict')
   })
+
+  it('returns a JSON 500 instead of hanging when a GET view throws', async () => {
+    const router = realRouter()
+    const current = store()
+    const failing: SettingsViewSources = {
+      ...views(current),
+      status: () => { throw new Error('status exploded') },
+      config: () => { throw new Error('config exploded') },
+      audit: () => { throw new Error('audit exploded') },
+    }
+    registerSettingsRoutes(router as unknown as WebServerFace, current, failing, ownerConnection)
+    for (const path of ['/second-look/status', '/second-look/config', '/second-look/audit']) {
+      const exchange = fakeExchange('GET', path)
+      await router.match(path)!.handler(exchange.req, exchange.res)
+      expect(exchange.written.status, path).toBe(500)
+      expect(String(exchange.written.body), path).toContain('"ok":false')
+    }
+  })
 })

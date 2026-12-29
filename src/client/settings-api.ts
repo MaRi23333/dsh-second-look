@@ -50,6 +50,15 @@ export interface GatePatch {
   maxEvidenceItemsStrict?: number | null
 }
 
+const REQUEST_TIMEOUT_MS = 10_000
+
+/** Bound every settings/audit request so a stuck host route cannot freeze the UI. */
+function requestInit(init: RequestInit): RequestInit {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
+    : init
+}
+
 async function readJson<T>(response: Response): Promise<T> {
   try {
     return await response.json() as T
@@ -72,7 +81,7 @@ export interface GateStatusView {
 
 export async function fetchStatus(): Promise<GateStatusView> {
   try {
-    const response = await fetch('/second-look/status', { cache: 'no-store' })
+    const response = await fetch('/second-look/status', requestInit({ cache: 'no-store' }))
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` }
     return await readJson<GateStatusView>(response)
   } catch (error) {
@@ -82,7 +91,7 @@ export async function fetchStatus(): Promise<GateStatusView> {
 
 export async function fetchConfig(): Promise<GateConfigView> {
   try {
-    const response = await fetch('/second-look/config', { cache: 'no-store' })
+    const response = await fetch('/second-look/config', requestInit({ cache: 'no-store' }))
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` }
     return await readJson<GateConfigView>(response)
   } catch (error) {
@@ -92,11 +101,11 @@ export async function fetchConfig(): Promise<GateConfigView> {
 
 export async function saveConfig(patch: GatePatch): Promise<GateConfigView> {
   try {
-    const response = await fetch('/second-look/config', {
+    const response = await fetch('/second-look/config', requestInit({
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(patch),
-    })
+    }))
     if (!response.ok) {
       const body = await readJson<GateConfigView>(response)
       return {
@@ -117,16 +126,16 @@ export type { AuditRecord } from '../settings/audit.ts'
 export interface AuditResponse { ok: boolean; blockedRecords?: readonly import('../settings/audit.ts').AuditRecord[]; persistenceDegraded?: boolean; records?: readonly import('../settings/audit.ts').AuditRecord[]; error?: string }
 export async function fetchAudit(): Promise<AuditResponse> {
   try {
-    const response = await fetch('/second-look/audit?limit=500', { cache: 'no-store' })
+    const response = await fetch('/second-look/audit?limit=500', requestInit({ cache: 'no-store' }))
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` }
     return await readJson<AuditResponse>(response)
   } catch { return { ok: false, error: 'network-error' } }
 }
 export async function clearAudit(scope: 'recent' | 'blocked' = 'recent'): Promise<{ ok: boolean; error?: string }> {
   try {
-    const response = await fetch('/second-look/audit/clear', {
+    const response = await fetch('/second-look/audit/clear', requestInit({
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ confirm: true, scope }),
-    })
+    }))
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` }
     return await readJson<{ ok: boolean; error?: string }>(response)
   } catch { return { ok: false, error: 'network-error' } }

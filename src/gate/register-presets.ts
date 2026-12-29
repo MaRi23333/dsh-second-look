@@ -46,23 +46,38 @@ export function mountPermissionPresets(ctx: Context): void {
       // host's set/apply equality check, so choosing a mode writes its identity.
       const wrappedDerive = function (this: PresetHost, state: PermissionState): string {
         const result = derive.call(this, state)
-        if (!ownKeys.has(result) || state.preset === result) return result
-        const nativeView = Object.create(this) as PresetHost
-        nativeView.presets = Object.fromEntries(Object.entries(this.presets).filter(([key]) => !ownKeys.has(key)))
-        return derive.call(nativeView, state)
+        try {
+          if (!ownKeys.has(result) || state.preset === result) return result
+          const nativeView = Object.create(this) as PresetHost
+          nativeView.presets = Object.fromEntries(Object.entries(this.presets).filter(([key]) => !ownKeys.has(key)))
+          const nativeResult = derive.call(nativeView, state)
+          return typeof nativeResult === 'string' ? nativeResult : result
+        } catch {
+          // Our extension must never break native preset derivation.
+          return result
+        }
       }
       const contributed = new Set([...previous].filter(([, prior]) => prior === undefined).map(([key]) => key))
       // Runtime contributions are per-session, like native Auto. They must not
       // become persisted defaults that would be invalid after uninstall.
       const wrappedCatalog = function (this: PresetHost) {
         const result = catalog.call(this)
-        return { ...result, defaultOptions: result.defaultOptions.filter(option => !contributed.has(option.value)) }
+        try {
+          if (!Array.isArray(result?.defaultOptions)) return result
+          return { ...result, defaultOptions: result.defaultOptions.filter(option => !contributed.has(option.value)) }
+        } catch {
+          // Fall back to the untouched host catalog if our view cannot be built.
+          return result
+        }
+      }
+      const emitCatalogChanged = (): void => {
+        try { host.emitCatalogChanged() } catch { /* Notification failure must not break preset registration or teardown. */ }
       }
       host.catalog = wrappedCatalog
       host.derive = wrappedDerive
       host.presets = { ...host.presets, ...owned }
       mounted.add(host)
-      host.emitCatalogChanged()
+      emitCatalogChanged()
       return () => {
         const next = { ...host.presets }
         for (const [key, spec] of Object.entries(owned)) {
@@ -75,7 +90,7 @@ export function mountPermissionPresets(ctx: Context): void {
         if (host.catalog === wrappedCatalog) host.catalog = catalog
         if (host.derive === wrappedDerive) host.derive = derive
         mounted.delete(host)
-        host.emitCatalogChanged()
+        emitCatalogChanged()
       }
     }, 'second-look: permission presets')
   })

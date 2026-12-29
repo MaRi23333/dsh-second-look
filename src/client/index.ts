@@ -78,15 +78,33 @@ export function apply(ctx: ClientContext): void {
   const lookupService = (name: string): unknown => {
     try { return ctx.get(name) } catch { return undefined }
   }
-  const isPermissionCatalog = (value: unknown): value is PermissionPresetsCatalog =>
-    typeof value === 'object' && value !== null && typeof (value as { catalog?: unknown }).catalog === 'function'
+  const isPermissionCatalog = (value: unknown): value is PermissionPresetsCatalog => {
+    try {
+      return typeof value === 'object' && value !== null && typeof (value as { catalog?: unknown }).catalog === 'function'
+    } catch {
+      return false
+    }
+  }
   const remoteBase = (host.remote ?? lookupService('remote')) as CatalogHost['remote'] | undefined
+  const legacyPermissionPresets = (): unknown => {
+    try {
+      return (remoteBase as { permissionPresets?: unknown } | undefined)?.permissionPresets
+    } catch {
+      // DSH 0.4 Cordis 4.3 exposes `remote` as an associated Service proxy:
+      // reading `.permissionPresets` without the matching inject throws.
+      return undefined
+    }
+  }
   const resolvePermissionPresets = (): PermissionPresetsCatalog | undefined => {
-    for (const candidate of [
-      lookupService('remote:permissionPresets'),
-      lookupService('remote.permissionPresets'),
-      (remoteBase as { permissionPresets?: unknown } | undefined)?.permissionPresets,
-    ]) {
+    // Evaluate every candidate lazily: the legacy direct-property fallback
+    // must never run (or throw) before the injectable ctx.get lookups miss.
+    const readers: (() => unknown)[] = [
+      () => lookupService('remote:permissionPresets'),
+      () => lookupService('remote.permissionPresets'),
+      legacyPermissionPresets,
+    ]
+    for (const read of readers) {
+      const candidate = read()
       if (isPermissionCatalog(candidate)) return candidate
     }
     return undefined
@@ -101,10 +119,20 @@ export function apply(ctx: ClientContext): void {
   ), 'second-look: host language')
   const catalogRemote = {
     $on: (name: 'permission-presets/catalog-changed', listener: () => void) => {
-      const stop = remoteBase?.$on(name, listener)
-      return typeof stop === 'function' ? stop : () => undefined
+      try {
+        const stop = remoteBase?.$on(name, listener)
+        return typeof stop === 'function' ? stop : () => undefined
+      } catch {
+        return () => undefined
+      }
     },
-    get permissionPresets() { return resolvePermissionPresets() },
+    get permissionPresets() {
+      try {
+        return resolvePermissionPresets()
+      } catch {
+        return undefined
+      }
+    },
   } satisfies CatalogHost['remote']
   const catalog = new SessionCatalog({ connection: ctx.get('connection') as unknown as CatalogHost['connection'], remote: catalogRemote })
   effectCtx.effect(() => () => catalog.dispose(), 'second-look: session catalog')
@@ -112,7 +140,7 @@ export function apply(ctx: ClientContext): void {
   if (typeof eventCtx.on === 'function') {
     try {
       const stopService = eventCtx.on('internal/service', (name) => {
-        if (name === 'remote:permissionPresets' || name === 'remote.permissionPresets') catalog.refresh()
+        if (name === 'remote:permissionPresets' || name === 'remote.permissionPresets') catalog.retry()
       })
       effectCtx.effect(() => stopService, 'second-look: permission presets late binding')
     } catch { /* older client contexts may not expose internal service events */ }
@@ -124,7 +152,7 @@ export function apply(ctx: ClientContext): void {
     inject: (sessionId): SessionPickerInjected => ({
       sessionKey: String(sessionId),
       catalogStore: catalog.store,
-      retryCatalog: catalog.refresh,
+      retryCatalog: catalog.retry,
       notify: message => {
         try {
           const scope = host.sessions.scope?.(String(sessionId))

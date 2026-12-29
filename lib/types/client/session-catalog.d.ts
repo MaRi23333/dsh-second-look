@@ -42,21 +42,38 @@ export interface CatalogHost {
         readonly permissionPresets?: PermissionPresetsCatalog | undefined;
     };
 }
+/** Optional request budget so tests can use shorter timers or fake timers. */
+export interface SessionCatalogOptions {
+    /** Timeout for the permission catalog RPC; defaults to 10_000 ms. */
+    catalogTimeoutMs?: number;
+    /** Backward-compatible alias for `catalogTimeoutMs`. */
+    requestTimeoutMs?: number;
+}
 export declare class SessionCatalog {
     private readonly host;
+    /** The catalog RPC should not leave the picker in a permanent loading state. */
+    static readonly DEFAULT_CATALOG_TIMEOUT_MS = 10000;
+    static readonly DEFAULT_REQUEST_TIMEOUT_MS = 10000;
     readonly store: SnapshotSource<CatalogState> & {
         set: (value: CatalogState) => void;
     };
-    private readonly stopCatalog;
-    private readonly stopGeneration;
+    private stopCatalog;
+    private stopGeneration;
     private generationId;
     private epoch;
     private disposed;
-    constructor(host: CatalogHost);
+    private readonly catalogTimeoutMs;
+    private readonly timers;
+    constructor(host: CatalogHost, options?: SessionCatalogOptions | number);
     private syncGeneration;
     private publish;
+    /** Degraded background failures keep the error snapshot stable so open native menus/dialogs stay mounted. */
+    private failRead;
     /** Withdraw stale rows immediately; only the newest same-generation read may settle. */
     refresh: () => void;
+    /** Degraded-state retry: keep the current error snapshot until a valid catalog actually arrives. */
+    retry: () => void;
+    private runRead;
     private accepts;
     dispose(): void;
 }

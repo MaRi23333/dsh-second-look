@@ -85,6 +85,7 @@ export function registerSettingsRoutes(
         sendJson(res, rejection, { ok: false, error })
         return
       }
+      try {
       const url = new URL(req.url ?? '/', 'http://localhost')
       const sub = url.pathname.replace(/^\/second-look\/?/, '')
       if (req.method === 'GET') {
@@ -167,6 +168,10 @@ export function registerSettingsRoutes(
           return
         }
         sendJson(res, 500, { ok: false, error: 'update-failed' })
+      }
+      } catch {
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'internal' })
+        else if (!res.writableEnded) res.end()
       }
     },
   })

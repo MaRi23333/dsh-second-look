@@ -2,12 +2,14 @@
  * Real DSH 0.4.0-rc.1 offline integration compatibility suite.
  *
  * Runs only when a local unpacked 0.4 runtime is present (the retained
- * `dsh-plugin-dev/.tmp/second-look-040-audit/dsh` copy or
+ * `dsh-plugin-dev/.tmp/second-look-019-audit/dsh` or
+ * `dsh-plugin-dev/.tmp/second-look-040-audit/dsh` copy, or
  * `SECOND_LOOK_DSH_04_ROOT`). CI without that local directory skips this file
  * gracefully. Every model call is a local in-process mock adapter; no network
  * requests and no modification of the user's DSH profile.
  */
 import { describe, expect, it } from 'vitest'
+import { JSDOM } from 'jsdom'
 import { existsSync, readFileSync } from 'node:fs'
 import { cp, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -36,11 +38,14 @@ import type { Session } from '@deepseek-ai/dsh-session'
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const WORKSPACE = path.resolve('work-04')
 const envRoot = process.env.SECOND_LOOK_DSH_04_ROOT
-const defaultAuditRoot = path.resolve(ROOT, '..', '..', '.tmp', 'second-look-040-audit', 'dsh')
+const defaultAuditRoots = [
+  path.resolve(ROOT, '..', '..', '.tmp', 'second-look-019-audit', 'dsh'),
+  path.resolve(ROOT, '..', '..', '.tmp', 'second-look-040-audit', 'dsh'),
+]
 
 function findHostRoot(): string | undefined {
   const candidates = envRoot === undefined
-    ? [defaultAuditRoot]
+    ? defaultAuditRoots
     : [path.resolve(envRoot), path.resolve(envRoot, 'dsh')]
   for (const candidate of candidates) {
     const pkg = path.join(candidate, 'package.json')
@@ -290,15 +295,275 @@ function createFakePresets(key: object) {
   return { presets, acquired: () => acquired }
 }
 
+interface ClientLoaderDef {
+  readonly id: string
+  readonly chunk?: string
+  readonly provides?: Readonly<Record<string, (req: (name: string) => unknown) => unknown>>
+  readonly factory: (req: (name: string) => unknown) => unknown
+}
+interface ClientWindow {
+  __ModuleLoader__: { load(def: ClientLoaderDef): void }
+  eval(source: string): unknown
+  document: Document
+}
+interface ClientSlotEntry {
+  readonly component: unknown
+  readonly options: { readonly priority?: number; readonly id?: string }
+}
+interface ClientSlotRegistry {
+  installLocale(face: unknown): void
+  provideRoot(contribution: unknown): () => void
+  installScope(scope: string, adapter: unknown): void
+  register(options: unknown, component: unknown): () => void
+  entries(key: string): readonly ClientSlotEntry[]
+  renderSlot(key: string, owner: object): unknown
+}
+type ClientHarnessContext = HostContext & { slots: ClientSlotRegistry }
+interface ClientGenerationStore {
+  getSnapshot(): { id: number } | undefined
+  subscribe(listener: () => void): () => void
+  set(next: { id: number } | undefined): void
+}
+interface ClientHarness {
+  readonly ctx: ClientHarnessContext
+  readonly fiber: HostFiber
+  readonly generation: ClientGenerationStore
+  readonly disposeRoot: () => void
+}
+interface ClientLocale {
+  register(ns: string, dictionaries: { zh: Record<string, string>; en: Record<string, string> }): () => void
+  bind(ns: string): (key: string, params?: Record<string, unknown>) => string
+  getSnapshot(): { revision: number }
+  subscribe(listener: () => void): () => void
+}
+interface ClientJsxRuntime {
+  jsx(type: unknown, props: unknown): unknown
+}
+interface ClientReactDomClient {
+  createRoot(container: Element): { render(node: unknown): void; unmount(): void }
+}
+interface ClientReactDom {
+  flushSync(fn: () => void): void
+}
+interface RealClientRuntime {
+  readonly document: Document
+  readonly ReactDOMClient: ClientReactDomClient
+  readonly ReactDOM: ClientReactDom
+  makeHarness(options: { late: boolean }): Promise<ClientHarness>
+  mountPresets(ctx: ClientHarnessContext): Promise<void>
+  close(): void
+}
+
+async function createReal04ClientRuntime(): Promise<RealClientRuntime> {
+  if (hostRoot === undefined) throw new Error('DSH 0.4 host root is unavailable')
+  const cordis = await loadHost('@deepseek-ai/cordis') as {
+    Context: new () => ClientHarnessContext
+    Service: new (ctx: unknown, name: string) => { readonly ctx: unknown }
+  }
+  const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', {
+    url: 'http://localhost/', pretendToBeVisual: true, runScripts: 'outside-only',
+  })
+  const win = dom.window as unknown as ClientWindow
+  const defs = new Map<string, ClientLoaderDef>()
+  const chunkDefs = new Map<string, ClientLoaderDef>()
+  const provided = new Map<string, { pkg: string; provider: (req: (name: string) => unknown) => unknown }>()
+  win.__ModuleLoader__ = {
+    load(def: ClientLoaderDef): void {
+      if (def.provides !== undefined) {
+        for (const [name, provider] of Object.entries(def.provides)) provided.set(name, { pkg: def.id, provider })
+      }
+      if (def.chunk !== undefined) chunkDefs.set(`${def.id}#${def.chunk}`, def)
+      else defs.set(def.id, def)
+    },
+  }
+  const moduleCache = new Map<string, { exports: unknown }>()
+  const storeStub = {
+    createSnapshotStore(initial: unknown) {
+      let value = initial
+      const listeners = new Set<() => void>()
+      return {
+        getSnapshot: () => value,
+        subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } },
+        set: (next: unknown) => { value = next; for (const fn of Array.from(listeners)) fn() },
+      }
+    },
+  }
+  function loadDef(def: ClientLoaderDef, key: string): unknown {
+    const cached = moduleCache.get(key)
+    if (cached !== undefined) return cached.exports
+    const module: { exports: unknown } = { exports: {} }
+    moduleCache.set(key, module)
+    const result = def.factory(makeRequire(def.id))
+    if (result !== undefined) module.exports = result
+    return module.exports
+  }
+  function loadPackage<T>(id: string): T {
+    const def = defs.get(id)
+    if (def === undefined) throw new Error(`0.4 client module missing: ${id}`)
+    return loadDef(def, `pkg:${id}`) as T
+  }
+  function providedModule<T>(name: string): T {
+    const entry = provided.get(name)
+    if (entry === undefined) throw new Error(`0.4 client provided module missing: ${name}`)
+    return entry.provider(makeRequire(entry.pkg)) as T
+  }
+  function makeRequire(pkgId: string): (target: string) => unknown {
+    return (target: string): unknown => {
+      if (target.startsWith('./')) {
+        const chunk = target.slice(2)
+        const def = chunkDefs.get(`${pkgId}#${chunk}`)
+        if (def !== undefined) return loadDef(def, `chunk:${pkgId}#${chunk}`)
+        throw new Error(`0.4 client chunk missing: ${target} from ${pkgId}`)
+      }
+      const providedEntry = provided.get(target)
+      if (providedEntry !== undefined) return providedEntry.provider(makeRequire(providedEntry.pkg))
+      if (target === '@deepseek-ai/cordis') return cordis
+      if (target === '@deepseek-ai/dsh-client-store') return storeStub
+      if (target === '@deepseek-ai/dsh-client-ui-slots/client') return loadPackage('@deepseek-ai/dsh-client-ui-slots')
+      if (target === '@deepseek-ai/dsh-client-ui-primitives/client') return loadPackage('@deepseek-ai/dsh-client-ui-primitives')
+      if (defs.has(target)) return loadPackage(target)
+      throw new Error(`0.4 client module unresolvable: ${target} from ${pkgId}`)
+    }
+  }
+  const hostFile = (rel: string): string => path.join(hostRoot, 'node_modules', '@deepseek-ai', rel)
+  const evalClientFile = (file: string): void => {
+    const source = readFileSync(file, 'utf8')
+    win.eval(`${source}\n//# sourceURL=${file.replaceAll('\\', '/')}`)
+  }
+  evalClientFile(hostFile('dsh-client-ui-slots/lib/client.js'))
+  evalClientFile(hostFile('dsh-client-ui-react/lib/client.js'))
+  for (const chunk of ['client.rolldown-runtime.js', 'client.react.js', 'client.react-jsx-runtime.js', 'client.react-dom.js', 'client.react-dom-client.js']) {
+    evalClientFile(hostFile(`dsh-client-ui-react/lib/${chunk}`))
+  }
+  evalClientFile(hostFile('dsh-client-ui-renderer/lib/client.js'))
+  evalClientFile(hostFile('dsh-client-ui-primitives/lib/client.js'))
+  evalClientFile(path.join(ROOT, 'lib', 'client.js'))
+
+  const ReactDOMClient = providedModule<ClientReactDomClient>('react-dom/client')
+  const ReactDOM = providedModule<ClientReactDom>('react-dom')
+  const jsxRuntime = providedModule<ClientJsxRuntime>('react/jsx-runtime')
+  const rendererModule = loadPackage<{ inject: unknown; apply: unknown }>('@deepseek-ai/dsh-client-ui-renderer')
+  const pluginModule = loadPackage<{ inject: unknown; apply: unknown }>('dsh-second-look')
+
+  class RemoteClientService extends cordis.Service {
+    constructor(ctx: unknown) { super(ctx, 'remote') }
+    $on(): () => void { return () => undefined }
+  }
+  class PresetsService extends cordis.Service {
+    constructor(ctx: unknown) { super(ctx, 'remote:permissionPresets') }
+    async catalog(): Promise<{ ok: true; value: { options: { value: string; name: string }[]; defaultOptions: { value: string; name: string }[]; defaultPreset: string } }> {
+      const values = ['read-only', 'workspace-write', 'danger-full-access', 'second-look-daily', 'second-look-strict']
+      return {
+        ok: true,
+        value: {
+          options: values.map(value => ({ value, name: value })),
+          defaultOptions: values.slice(0, 3).map(value => ({ value, name: value })),
+          defaultPreset: 'read-only',
+        },
+      }
+    }
+  }
+
+  const makeLocale = (): ClientLocale => {
+    const dicts = new Map<string, { zh: Record<string, string>; en: Record<string, string> }>()
+    let revision = 0
+    let snapshot = { revision }
+    const listeners = new Set<() => void>()
+    const notify = (): void => {
+      revision += 1
+      snapshot = { revision }
+      for (const listener of Array.from(listeners)) listener()
+    }
+    return {
+      register: (ns, dictionaries) => {
+        dicts.set(ns, dictionaries)
+        notify()
+        return () => { dicts.delete(ns); notify() }
+      },
+      bind: ns => (key, params) => {
+        const dictionaries = dicts.get(ns)
+        const template = dictionaries?.zh[key] ?? dictionaries?.en[key] ?? key
+        return template.replace(/\{(\w+)\}/g, (_match, name: string) => String(params?.[name] ?? ''))
+      },
+      getSnapshot: () => snapshot,
+      subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    }
+  }
+  const makeGenerationStore = (initial: { id: number } | undefined): ClientGenerationStore => {
+    let value = initial
+    const listeners = new Set<() => void>()
+    return {
+      getSnapshot: () => value,
+      subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      set: next => { value = next; for (const listener of Array.from(listeners)) listener() },
+    }
+  }
+
+  const makeHarness = async (options: { late: boolean }): Promise<ClientHarness> => {
+    const ctx = new cordis.Context()
+    ctx.provide('modules', {})
+    await ctx.plugin({ name: 'dsh-client-ui-renderer', inject: rendererModule.inject, apply: rendererModule.apply })
+    const locale = makeLocale()
+    ctx.provide('locale', locale)
+    ctx.slots.installLocale(locale)
+    const generation = makeGenerationStore(options.late ? undefined : { id: 1 })
+    ctx.provide('connection', { generation })
+    ctx.provide('sessions', { binding: (_id: string) => undefined, scope: (_id: string) => undefined })
+    ctx.provide('conversation', {})
+    const projectionSnapshot = { currentValue: 'second-look-daily' }
+    const projection = { getSnapshot: () => projectionSnapshot, subscribe: () => () => undefined }
+    ctx.slots.provideRoot({ keyedHooks: { projection: () => projection } })
+    const binding = { key: 'session-a', hooks: {}, keyedHooks: {}, props: {}, ctx }
+    const bindingSource = { getSnapshot: () => binding, subscribe: () => () => undefined }
+    ctx.slots.installScope('session', {
+      current: bindingSource,
+      bindingSource: () => bindingSource,
+      renderArea: (_binding: unknown, props: { children?: unknown }) => props.children,
+    })
+    const RootShell = (props: {
+      SessionProvider: (props: { children?: unknown }) => unknown
+      renderSlot: (key: string, owner: object) => unknown
+    }): unknown => jsxRuntime.jsx(props.SessionProvider, {
+      children: props.renderSlot('conversation.input.permission', { locked: false }),
+    })
+    const disposeRoot = ctx.slots.register({
+      name: 'root',
+      children: {
+        'conversation.input.permission': { kind: 'single', scope: 'session' },
+        'settings.section': { kind: 'list', scope: 'root' },
+        'settings.section.icon': { kind: 'list', scope: 'root', inline: true },
+      },
+    }, RootShell)
+    await ctx.plugin(RemoteClientService)
+    if (!options.late) await ctx.plugin(PresetsService)
+    const fiber = ctx.plugin({ name: 'dsh-second-look', inject: pluginModule.inject, apply: pluginModule.apply })
+    await fiber
+    return { ctx, fiber, generation, disposeRoot }
+  }
+
+  const mountPresets = async (ctx: ClientHarnessContext): Promise<void> => {
+    await ctx.plugin(PresetsService)
+  }
+
+  return {
+    document: win.document,
+    ReactDOMClient,
+    ReactDOM,
+    makeHarness,
+    mountPresets,
+    close: () => { dom.window.close() },
+  }
+}
+
 suite('DSH 0.4.0-rc.1 offline isolated compatibility', () => {
-  it('manifest keeps 0.1.8 bounds, omits engines.dsh, and all 7 client inject packages exist in 0.4', () => {
+  it('manifest keeps 0.1.9 bounds, omits engines.dsh, and all 7 client inject packages exist in 0.4', () => {
     const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')) as {
       version: string
       engines: Record<string, string>
       peerDependencies: Record<string, string>
       dsh: { client: { inject: string[] } }
     }
-    expect(pkg.version).toBe('0.1.8')
+    expect(pkg.version).toBe('0.1.9')
     expect(pkg.engines.dsh).toBeUndefined()
     expect(pkg.peerDependencies['@deepseek-ai/cordis']).toBe('^4.0.5-alpha.1')
     for (const [name, range] of Object.entries(pkg.peerDependencies)) {
@@ -822,6 +1087,91 @@ suite('DSH 0.4.0-rc.1 offline isolated compatibility', () => {
       await ctx.fiber.dispose()
     } finally {
       await rm(temp, { recursive: true, force: true })
+    }
+  })
+
+  it('renders Chinese permission labels and icons through the real 0.4 Cordis 4.3 client slot/renderer pipeline', async () => {
+    const runtime = await createReal04ClientRuntime()
+    const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+    try {
+      // Scenario 1: connection generation and remote:permissionPresets exist before apply.
+      const ready = await runtime.makeHarness({ late: false })
+      try {
+        expect((ready.fiber as unknown as { state: number }).state).toBe(2)
+        const permissionEntries = ready.ctx.slots.entries('conversation.input.permission')
+        expect(permissionEntries.map(entry => entry.options.priority ?? 0)).toEqual([-10])
+        expect(ready.ctx.slots.entries('settings.section').some(entry => entry.options.id === 'second-look')).toBe(true)
+        expect(ready.ctx.slots.entries('settings.section.icon').some(entry => entry.options.id === 'second-look')).toBe(true)
+        const container = runtime.document.createElement('div')
+        runtime.document.body.appendChild(container)
+        const root = runtime.ReactDOMClient.createRoot(container)
+        runtime.ReactDOM.flushSync(() => { root.render(ready.ctx.slots.renderSlot('root', {})) })
+        await wait(60)
+        const trigger = container.querySelector<HTMLButtonElement>('.sl-permission')
+        expect(trigger).not.toBeNull()
+        expect(trigger?.disabled).toBe(false)
+        expect(trigger?.textContent).toContain('日常审查')
+        expect(trigger?.textContent).not.toContain('加载权限')
+        expect(trigger?.querySelector('svg')).not.toBeNull()
+        trigger?.click()
+        await wait(60)
+        const menu = runtime.document.body.querySelector('[role="menu"]')
+        expect(menu).not.toBeNull()
+        expect(menu?.textContent).toContain('日常审查')
+        expect(menu?.textContent).toContain('加强审查')
+        expect(menu?.textContent).not.toContain('Routine review')
+        expect(menu?.textContent).not.toContain('Enhanced review')
+        const items = menu?.querySelectorAll('[role="menuitem"]') ?? []
+        expect(items).toHaveLength(5)
+        for (const item of items) expect(item.querySelector('svg')).not.toBeNull()
+        expect(menu?.innerHTML).toContain('M8 1.75 13 3.6')
+        root.unmount()
+        ready.disposeRoot()
+        container.remove()
+      } finally {
+        await ready.ctx.fiber.dispose()
+      }
+
+      // Scenario 2: connection generation and remote:permissionPresets arrive after apply.
+      const late = await runtime.makeHarness({ late: true })
+      try {
+        expect((late.fiber as unknown as { state: number }).state).toBe(2)
+        const container = runtime.document.createElement('div')
+        runtime.document.body.appendChild(container)
+        const root = runtime.ReactDOMClient.createRoot(container)
+        runtime.ReactDOM.flushSync(() => { root.render(late.ctx.slots.renderSlot('root', {})) })
+        await wait(40)
+        const offline = container.querySelector<HTMLButtonElement>('.sl-permission')
+        expect(offline?.disabled).toBe(true)
+        expect(offline?.textContent).toContain('权限连接已断开')
+        late.generation.set({ id: 1 })
+        await wait(50)
+        const recovered = container.querySelector<HTMLButtonElement>('.sl-permission')
+        expect(recovered).not.toBeNull()
+        expect(recovered?.disabled).toBe(false)
+        expect(recovered?.textContent).not.toContain('加载权限')
+        await runtime.mountPresets(late.ctx)
+        await wait(60)
+        const trigger = container.querySelector<HTMLButtonElement>('.sl-permission')
+        expect(trigger?.textContent).toContain('日常审查')
+        trigger?.click()
+        await wait(60)
+        const menu = runtime.document.body.querySelector('[role="menu"]')
+        expect(menu).not.toBeNull()
+        expect(menu?.textContent).toContain('日常审查')
+        expect(menu?.textContent).toContain('加强审查')
+        const items = menu?.querySelectorAll('[role="menuitem"]') ?? []
+        expect(items).toHaveLength(5)
+        for (const item of items) expect(item.querySelector('svg')).not.toBeNull()
+        expect(menu?.innerHTML).toContain('M8 1.75 13 3.6')
+        root.unmount()
+        late.disposeRoot()
+        container.remove()
+      } finally {
+        await late.ctx.fiber.dispose()
+      }
+    } finally {
+      runtime.close()
     }
   })
 })

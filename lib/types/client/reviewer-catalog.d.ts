@@ -28,8 +28,9 @@ export type ReviewerCatalogResult = {
 } | {
     ok: false;
 };
+export declare const REVIEWER_CATALOG_TIMEOUT_MS = 10000;
 /** A failed catalog must never clear or replace a saved custom model route. */
 export declare function loadReviewerCatalog(ctx: {
     get(name: string): unknown;
-}): Promise<ReviewerCatalogResult>;
+}, timeoutMs?: number): Promise<ReviewerCatalogResult>;
 //# sourceMappingURL=reviewer-catalog.d.ts.map

@@ -29,6 +29,13 @@ const DAILY = 'second-look-daily'
 const STRICT = 'second-look-strict'
 const FULL = 'danger-full-access'
 const AUTO = 'auto'
+const SELECT_TIMEOUT_MS = 15_000
+/** Native three presets remain usable when the plugin catalog fails or times out. */
+const FALLBACK_OPTIONS: { value: string; name: string; description?: string | undefined }[] = [
+  { value: 'read-only', name: 'read-only' },
+  { value: 'workspace-write', name: 'workspace-write' },
+  { value: FULL, name: FULL },
+]
 const icons: Record<string, ReactNode> = {
   'read-only': <PermissionIconReadOnlyRegular />,
   'workspace-write': <PermissionIconWorkspaceWriteRegular />,
@@ -70,17 +77,37 @@ export function SessionPicker({
   const [open, setOpen] = useState(false)
   const [confirmation, setConfirmation] = useState<string | null>(null)
   const [acknowledged, setAcknowledged] = useState(false)
-  const [failed, setFailed] = useState(false)
+  const [notice, setNotice] = useState<'failed' | 'timeout' | null>(null)
   const request = useRef(0)
+  const selectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const previousPermission = useRef<{ sessionKey: string; value: string } | null>(null)
   const currentValue = selection?.currentValue
   const catalog = state.value
+  const clearSelectTimer = (): void => {
+    if (selectTimer.current !== null) {
+      clearTimeout(selectTimer.current)
+      selectTimer.current = null
+    }
+  }
   useEffect(() => {
     ++request.current
+    if (selectTimer.current !== null) {
+      clearTimeout(selectTimer.current)
+      selectTimer.current = null
+    }
     setPick(null)
-    setFailed(false)
-    return () => { ++request.current }
+    setNotice(null)
+    return () => {
+      ++request.current
+      if (selectTimer.current !== null) {
+        clearTimeout(selectTimer.current)
+        selectTimer.current = null
+      }
+    }
   }, [sessionKey, state.connected])
+  useEffect(() => {
+    setNotice(null)
+  }, [currentValue])
   useEffect(() => {
     setOpen(false)
     setConfirmation(null)
@@ -104,18 +131,32 @@ export function SessionPicker({
     if (entry !== undefined && (name === value || name === entry[1])) return t(entry[0])
     return /^[a-z0-9]+(-[a-z0-9]+)*$/.test(name) ? name.split('-').map(word => word[0]!.toUpperCase() + word.slice(1)).join(' ') : name
   }
-  const visibleOptions = catalog?.options ?? []
+  const degraded = catalog === null && state.connected && state.error
+  const visibleOptions = catalog?.options ?? (degraded ? FALLBACK_OPTIONS : [])
   const displayedValue = pick !== null && visibleOptions.some(option => option.value === pick) ? pick : selection.currentValue
-  const current = catalog?.options.find(option => option.value === displayedValue)
+  const current: { value: string; name: string; description?: string | undefined } | undefined =
+    visibleOptions.find(option => option.value === displayedValue)
   const currentLabel = label(displayedValue, current?.name)
   const submit = (id: string): void => {
     const token = ++request.current
+    clearSelectTimer()
     setPick(id)
-    setFailed(false)
-    void Promise.resolve().then(() => select(id)).catch(() => false).then(ok => {
+    setNotice(null)
+    const timeout = new Promise<'timeout'>(resolve => {
+      selectTimer.current = setTimeout(() => {
+        selectTimer.current = null
+        resolve('timeout')
+      }, SELECT_TIMEOUT_MS)
+    })
+    const completion = Promise.resolve().then(() => select(id)).then(
+      (ok): 'ok' | 'failed' => ok ? 'ok' : 'failed',
+      (): 'failed' => 'failed',
+    )
+    void Promise.race([completion, timeout]).then(outcome => {
       if (request.current !== token) return
+      clearSelectTimer()
       setPick(null)
-      setFailed(!ok)
+      setNotice(outcome === 'ok' ? null : outcome)
     })
   }
   const choose = (id: string): void => {
@@ -128,7 +169,7 @@ export function SessionPicker({
   const auto = confirmation === AUTO
   return <>
     <style>{STYLES}</style>
-    {catalog === null ? <button type="button" className="sl-permission" disabled={!state.connected || !state.error} onClick={retryCatalog}>
+    {catalog === null && !degraded ? <button type="button" className="sl-permission" disabled={!state.connected || !state.error} onClick={retryCatalog}>
       {t(!state.connected ? 'review.offline' : state.error ? 'review.retry' : 'review.loading')}
     </button> : <Menu open={open} items={visibleOptions.map(option => ({
       id: option.value,
@@ -137,14 +178,17 @@ export function SessionPicker({
     }))} selectedId={displayedValue} onSelect={choose} onClose={() => { setOpen(false) }} side="top" portal anchor={
       <button type="button" className="sl-permission" aria-label={t('mode', { name: currentLabel })}
         title={displayedValue === AUTO ? t('auto.description') : current?.description}
-        disabled={locked || pick !== null || confirmation !== null} onClick={() => { setOpen(value => !value) }}>
+        disabled={locked || pick !== null || confirmation !== null} onClick={() => {
+          if (degraded && !open) retryCatalog()
+          setOpen(value => !value)
+        }}>
         {icons[displayedValue] === undefined ? null : <span className="sl-permission-icon" aria-hidden>{icons[displayedValue]}</span>}
         <span className="sl-permission-label">{currentLabel}</span>
         <span className={`sl-permission-chevron${open ? ' sl-permission-open' : ''}`} aria-hidden><IconChevronDownOutlineRegular /></span>
       </button>
     } />}
-    {failed ? <span role="status" className="sl-permission-error">{t('review.failed')}</span> : null}
-    {confirmation !== null && catalog !== null ? <RiskConfirmation open
+    {notice !== null ? <span role="status" className="sl-permission-error">{t(notice === 'timeout' ? 'review.timeout' : 'review.failed')}</span> : null}
+    {confirmation !== null && visibleOptions.length > 0 ? <RiskConfirmation open
       title={t(auto ? 'auto.confirm.title' : 'confirm.title')}
       description={t(auto ? 'auto.confirm.description' : 'confirm.description')}
       acknowledgeLabel={t(auto ? 'auto.confirm.acknowledge' : 'confirm.acknowledge')}

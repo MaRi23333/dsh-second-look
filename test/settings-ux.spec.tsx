@@ -88,3 +88,8 @@ it('handles a rejected model RPC without choosing a working model or clearing co
   expect(await loadReviewerCatalog(catalogHost({ 'remote.session': { modelCatalog: async () => { throw new Error('offline') } } }))).toEqual({ ok: false })
   expect(await loadReviewerCatalog(catalogHost({ 'remote.session': { modelCatalog: async () => ({ ok: true, value: catalog }) } }))).toEqual({ ok: true, value: catalog })
 })
+it('times out a hung model catalog RPC without hanging the settings page', async () => {
+  const started = Date.now()
+  expect(await loadReviewerCatalog(catalogHost({ 'remote:models': { catalog: () => new Promise(() => undefined) } }), 25)).toEqual({ ok: false })
+  expect(Date.now() - started).toBeLessThan(500)
+})
